@@ -1,0 +1,268 @@
+From 51fc8fd0783a6659c8b9455ba6b3244b8973268e Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:16 +0000
+Subject: [PATCH 16/33] t3-ava: brand desktop app side-by-side with isolated
+
+---
+ apps/desktop/package.json                     |  2 +-
+ .../src/app/DesktopAppIdentity.test.ts        | 10 ++---
+ .../src/app/DesktopEnvironment.test.ts        |  4 +-
+ apps/desktop/src/app/DesktopEnvironment.ts    |  4 +-
+ apps/desktop/src/app/DesktopStatePaths.ts     |  2 +-
+ apps/desktop/src/app/DesktopUserData.test.ts  |  6 +--
+ apps/desktop/src/app/DesktopUserData.ts       |  4 +-
+ .../src/updates/DesktopUpdatePolicy.ts        |  4 +-
+ scripts/build-desktop-artifact.ts             | 39 ++++++++++---------
+ 9 files changed, 39 insertions(+), 36 deletions(-)
+
+diff --git a/apps/desktop/package.json b/apps/desktop/package.json
+index 92a67f2947..3d5ec012ec 100644
+--- a/apps/desktop/package.json
++++ b/apps/desktop/package.json
+@@ -44,5 +44,5 @@
+     "tailwindcss": "^4.0.0",
+     "vite-plus": "catalog:"
+   },
+-  "productName": "T3 Code (Beta)"
++  "productName": "T3 Ava"
+ }
+diff --git a/apps/desktop/src/app/DesktopAppIdentity.test.ts b/apps/desktop/src/app/DesktopAppIdentity.test.ts
+index 74d134c0b1..a4ea32395f 100644
+--- a/apps/desktop/src/app/DesktopAppIdentity.test.ts
++++ b/apps/desktop/src/app/DesktopAppIdentity.test.ts
+@@ -133,7 +133,7 @@ const withIdentity = <A, E, R>(
+               input.legacyPathProbeError
+                 ? Effect.fail(input.legacyPathProbeError)
+                 : Effect.succeed(
+-                    input.legacyPathExists === true && /T3 Code \((Alpha|Dev)\)/.test(path),
++                    input.legacyPathExists === true && /T3 Ava( \(Dev\))?$/.test(path),
+                   ),
+             readFileString: () =>
+               Effect.succeed(input.packageJson ?? '{"t3codeCommitHash":"abcdef1234567890"}'),
+@@ -154,7 +154,7 @@ describe("DesktopAppIdentity", () => {
+         const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+         const userDataPath = yield* identity.resolveUserDataPath;
+ 
+-        assert.equal(userDataPath, "/Users/alice/Library/Application Support/t3code-v2");
++        assert.equal(userDataPath, "/Users/alice/Library/Application Support/t3ava");
+       }),
+       { legacyPathExists: true },
+     ),
+@@ -166,7 +166,7 @@ describe("DesktopAppIdentity", () => {
+         const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+         assert.equal(
+           yield* identity.resolveUserDataPath,
+-          "/Users/alice/Library/Application Support/T3 Code (Dev)",
++          "/Users/alice/Library/Application Support/T3 Ava (Dev)",
+         );
+       }),
+       {
+@@ -200,9 +200,9 @@ describe("DesktopAppIdentity", () => {
+ 
+         const runtimeName = calls.setName[0];
+         assert.isDefined(runtimeName);
+-        assert.equal(runtimeName, `T3 Code ${stage}`);
++        assert.equal(runtimeName, `T3 Ava ${stage}`);
+         assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
+-        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `T3 Code (${stage})`);
++        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `T3 Ava (${stage})`);
+       }),
+       { calls, environment },
+     );
+diff --git a/apps/desktop/src/app/DesktopEnvironment.test.ts b/apps/desktop/src/app/DesktopEnvironment.test.ts
+index 200745f111..9e3f110c7b 100644
+--- a/apps/desktop/src/app/DesktopEnvironment.test.ts
++++ b/apps/desktop/src/app/DesktopEnvironment.test.ts
+@@ -68,8 +68,8 @@ describe("DesktopEnvironment", () => {
+       );
+       const production = yield* makeEnvironment();
+ 
+-      assert.equal(development.stateDir, "/Users/alice/.t3/dev");
+-      assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
++      assert.equal(development.stateDir, "/Users/alice/.t3-ava/dev");
++      assert.equal(production.stateDir, "/Users/alice/.t3-ava/userdata");
+     }),
+   );
+ });
+diff --git a/apps/desktop/src/app/DesktopEnvironment.ts b/apps/desktop/src/app/DesktopEnvironment.ts
+index d012b5afe6..eb12f55a5f 100644
+--- a/apps/desktop/src/app/DesktopEnvironment.ts
++++ b/apps/desktop/src/app/DesktopEnvironment.ts
+@@ -86,7 +86,7 @@ export class DesktopEnvironment extends Context.Service<
+   }
+ >()("@t3tools/desktop/app/DesktopEnvironment") {}
+ 
+-const APP_BASE_NAME = "T3 Code";
++const APP_BASE_NAME = "T3 Ava";
+ 
+ function resolveDesktopAppStageLabel(input: {
+   readonly isDevelopment: boolean;
+@@ -230,7 +230,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
+     branding,
+     displayName,
+     appUserModelId: Option.getOrElse(config.appUserModelIdOverride, () =>
+-      isDevelopment ? "com.t3tools.t3code.dev" : "com.t3tools.t3code",
++      isDevelopment ? "com.t3ava.desktop.dev" : "com.t3ava.desktop",
+     ),
+     linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
+     linuxApplicationsDir,
+diff --git a/apps/desktop/src/app/DesktopStatePaths.ts b/apps/desktop/src/app/DesktopStatePaths.ts
+index 006dd97092..b599d8e906 100644
+--- a/apps/desktop/src/app/DesktopStatePaths.ts
++++ b/apps/desktop/src/app/DesktopStatePaths.ts
+@@ -16,7 +16,7 @@ export function resolveDesktopBaseDir(input: {
+   readonly t3Home: Option.Option<string>;
+ }): string {
+   return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () =>
+-    input.joinPath(input.homeDirectory, ".t3"),
++    input.joinPath(input.homeDirectory, ".t3-ava"),
+   );
+ }
+ 
+diff --git a/apps/desktop/src/app/DesktopUserData.test.ts b/apps/desktop/src/app/DesktopUserData.test.ts
+index 53e548bd1d..9480f6a611 100644
+--- a/apps/desktop/src/app/DesktopUserData.test.ts
++++ b/apps/desktop/src/app/DesktopUserData.test.ts
+@@ -7,7 +7,7 @@ import * as PlatformError from "effect/PlatformError";
+ 
+ import { clearStaleGpuCaches, resolveUserDataPath } from "./DesktopUserData.ts";
+ 
+-it.effect.each(["t3code", "T3 Code (Alpha)"])(
++it.effect.each(["t3code", "T3 Ava"])(
+   "preserves Windows credential keys from %s without copying browser databases",
+   (sourceName) =>
+     Effect.gen(function* () {
+@@ -15,9 +15,9 @@ it.effect.each(["t3code", "T3 Code (Alpha)"])(
+       const path = yield* Path.Path;
+       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-v2-profile-" });
+       const source = path.join(directory, sourceName);
+-      const destination = path.join(directory, "t3code-v2");
++      const destination = path.join(directory, "t3ava");
+       const state = '{"os_crypt":{"encrypted_key":"test-encrypted-key"}}';
+-      yield* fs.makeDirectory(path.join(directory, "T3 Code (Alpha)"), { recursive: true });
++      yield* fs.makeDirectory(path.join(directory, "T3 Ava"), { recursive: true });
+       yield* fs.makeDirectory(path.join(source, "IndexedDB"), { recursive: true });
+       yield* fs.writeFileString(path.join(source, "Local State"), state);
+       yield* fs.writeFileString(path.join(source, "IndexedDB", "LOCK"), "V1 owns this database");
+diff --git a/apps/desktop/src/app/DesktopUserData.ts b/apps/desktop/src/app/DesktopUserData.ts
+index 0124aa72e0..19e8fd3522 100644
+--- a/apps/desktop/src/app/DesktopUserData.ts
++++ b/apps/desktop/src/app/DesktopUserData.ts
+@@ -40,8 +40,8 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
+     const fs = yield* FileSystem.FileSystem;
+     const path = yield* Path.Path;
+     const names = input.isDevelopment
+-      ? { current: "t3code-dev", legacy: "T3 Code (Dev)" }
+-      : { current: "t3code-v2", legacy: "T3 Code (Alpha)" };
++      ? { current: "t3ava-dev", legacy: "T3 Ava (Dev)" }
++      : { current: "t3ava", legacy: "T3 Ava" };
+     const destinationPath = path.join(input.appDataDirectory, names.current);
+     const legacyPath = path.join(input.appDataDirectory, names.legacy);
+     const inspect = (resourcePath: string) =>
+diff --git a/apps/desktop/src/updates/DesktopUpdatePolicy.ts b/apps/desktop/src/updates/DesktopUpdatePolicy.ts
+index 757db8316c..eace1f9953 100644
+--- a/apps/desktop/src/updates/DesktopUpdatePolicy.ts
++++ b/apps/desktop/src/updates/DesktopUpdatePolicy.ts
+@@ -30,9 +30,9 @@ export class DesktopUpdatePolicy extends Context.Service<DesktopUpdatePolicy, Up
+ ) {}
+ 
+ export const unmanagedUpdatePolicy: UpdatePolicy = {
+-  mode: "auto",
++  mode: "off",
+   feedUrl: undefined,
+-  allowNightly: true,
++  allowNightly: false,
+   message: null,
+ };
+ 
+diff --git a/scripts/build-desktop-artifact.ts b/scripts/build-desktop-artifact.ts
+index b6bb677fb4..c01c3d3d2a 100644
+--- a/scripts/build-desktop-artifact.ts
++++ b/scripts/build-desktop-artifact.ts
+@@ -63,7 +63,7 @@ import { Command, Flag } from "effect/cli";
+ import { ChildProcess, ChildProcessSpawner } from "effect/process";
+ 
+ const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
+-const DESKTOP_APP_ID = "com.t3tools.t3code";
++const DESKTOP_APP_ID = "com.t3ava.desktop";
+ const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
+ 
+ const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
+@@ -2483,6 +2483,10 @@ export const stageAppleSpeech = Effect.fn("stageAppleSpeech")(function* (input:
+   readonly verbose: boolean;
+ }) {
+   if (input.platform !== "mac") return;
++  if (yield* Config.String("T3CODE_SKIP_APPLE_SPEECH").pipe(Config.withDefault(""), Effect.map((v) => v === "1"))) {
++    yield* Effect.logWarning("Skipping macOS Apple Speech helper (T3CODE_SKIP_APPLE_SPEECH=1).");
++    return;
++  }
+   const path = yield* Path.Path;
+   yield* runCommand(
+     ChildProcess.make(
+@@ -2819,11 +2823,15 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
+   wslRuntimeBundled = false,
+   arch?: typeof BuildArch.Type,
+ ) {
++  const skipAppleSpeech = yield* Config.String("T3CODE_SKIP_APPLE_SPEECH").pipe(
++    Config.withDefault(""),
++    Effect.map((v) => v === "1"),
++  );
+   const buildConfig: Record<string, unknown> = {
+     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
+     appId: DESKTOP_APP_ID,
+     productName: resolveDesktopProductName(version),
+-    artifactName: "T3-Code-${version}-${arch}.${ext}",
++    artifactName: "T3-Ava-${version}-${arch}.${ext}",
+     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
+     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
+     // binary as Node, and that mode still accepts inspector flags.
+@@ -2851,26 +2859,21 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
+       ...DESKTOP_EXTRA_RESOURCES,
+       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
+       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
+-      ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
++      ...(platform === "mac" && !skipAppleSpeech ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
+       ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
+       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
+     ],
+   };
+   const updateChannel = resolveDesktopUpdateChannel(version);
+-  // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
++  // Missing publish config infers a GitHub feed from tokens; private T3 Ava builds never publish upstream.
+   buildConfig.publish = null;
+-  if (!isDesktopPreviewVersion(version)) {
+-    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+-    if (publishConfig) {
+-      buildConfig.publish = [publishConfig];
+-    } else if (mockUpdates) {
+-      buildConfig.publish = [
+-        {
+-          provider: "generic",
+-          url: resolveMockUpdateServerUrl(mockUpdateServerPort),
+-        },
+-      ];
+-    }
++  if (!isDesktopPreviewVersion(version) && mockUpdates) {
++    buildConfig.publish = [
++      {
++        provider: "generic",
++        url: resolveMockUpdateServerUrl(mockUpdateServerPort),
++      },
++    ];
+   }
+ 
+   if (platform === "mac") {
+@@ -2914,8 +2917,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
+       },
+       protocols: [
+         {
+-          name: "T3 Code",
+-          schemes: ["t3code", "t3code-dev"],
++          name: "T3 Ava",
++          schemes: ["t3ava"],
+         },
+         {
+           name: "Web site URL",
+-- 
+2.43.0
+

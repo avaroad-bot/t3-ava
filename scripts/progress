@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Report job progress for T3 Ava's live job-progress bar above the composer.
+
+  progress set <id> --done N --total M [--name "Build index"] [--step "chunk 4/10"] [--live]
+  progress done <id>          # mark finished (shown for 5 min, then hidden)
+  progress clear <id>         # remove now
+
+From Python:
+  import subprocess
+  subprocess.run(["progress", "set", "build", "--done", str(i), "--total", str(n)])
+
+Writes ~/.progress/<id>.json atomically. Tags each job with the calling project
+folder so each workspace shows its own jobs; `started` is preserved from the first
+call so the ETA covers the full run. On Linux, inspects /proc/$CLAUDE_PID/cwd when
+available; on macOS/other hosts, falls back to the git top-level directory or cwd.
+"""
+import argparse, json, os, re, subprocess, sys, time
+
+DIR = os.path.expanduser("~/.progress")
+ARCHIVE = os.path.join(DIR, "archive")
+NAME_MAX, STEP_MAX = 40, 60
+ARCHIVE_AFTER_S = 24 * 3600
+VALID_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_id(job_id: str) -> str:
+    if not VALID_ID_RE.match(job_id) or ".." in job_id:
+        raise SystemExit(
+            f"Invalid job id {job_id!r}: use letters, digits, dot, underscore, or dash only."
+        )
+    return job_id
+
+
+def sweep():
+    cutoff = time.time() - ARCHIVE_AFTER_S
+    try:
+        for e in os.scandir(DIR):
+            if e.name.endswith(".json") and e.is_file() and e.stat().st_mtime < cutoff:
+                os.makedirs(ARCHIVE, exist_ok=True)
+                try:
+                    os.replace(e.path, os.path.join(ARCHIVE, e.name))
+                except FileNotFoundError:
+                    pass
+    except FileNotFoundError:
+        pass
+
+
+def short(s, n):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def finished(j):
+    return bool(j.get("total")) and j.get("done", 0) >= j["total"]
+
+
+def path(i):
+    return os.path.join(DIR, f"{validate_id(i)}.json")
+
+
+def load(i):
+    try:
+        with open(path(i)) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save(i, d):
+    os.makedirs(DIR, exist_ok=True)
+    tmp = path(i) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, path(i))
+
+
+a = argparse.ArgumentParser()
+a.add_argument("cmd", choices=["set", "done", "clear"])
+a.add_argument("id")
+a.add_argument("--done", type=float)
+a.add_argument("--total", type=float)
+a.add_argument("--name")
+a.add_argument("--step")
+a.add_argument(
+    "--live",
+    action="store_true",
+    help="mark as a continuous background feed (counted without a finite completion bar)",
+)
+a.add_argument("--session", help="owning session id (default: $CLAUDE_CODE_SESSION_ID)")
+a.add_argument("--project", help="owning project folder (default: git root or cwd)")
+x = a.parse_args()
+validate_id(x.id)
+
+d = load(x.id)
+before = dict(d)
+if x.cmd == "clear":
+    try:
+        os.remove(path(x.id))
+    except FileNotFoundError:
+        pass
+    sys.exit(0)
+if x.cmd == "done":
+    if finished(before):
+        sys.exit(0)
+    d["done"] = d.get("total") or 1
+    d["total"] = d.get("total") or 1
+else:
+    if x.done is None or x.total is None:
+        a.error("set needs --done and --total")
+    if "started" not in d or x.done < d.get("done", 0):
+        d["started"] = time.time()
+        d["startDone"] = x.done
+    d.update(done=x.done, total=x.total)
+    pair = d["total"] == d["done"] + 1
+    moved = before.get("total") == before.get("done", -2) + 1 and d["total"] != before.get("total")
+    if x.live or (pair and (before.get("live") or moved)):
+        d["live"] = True
+    else:
+        d.pop("live", None)
+    if x.name:
+        d["name"] = short(x.name, NAME_MAX)
+    if x.step is not None:
+        d["step"] = short(x.step, STEP_MAX)
+    if (
+        finished(before)
+        and finished(d)
+        and d["done"] == before.get("done")
+        and d["total"] == before.get("total")
+    ):
+        sys.exit(0)
+
+sess = x.session or os.environ.get("CLAUDE_CODE_SESSION_ID")
+if sess and not d.get("session"):
+    d["session"] = sess
+if x.project and os.path.isdir(os.path.expanduser(x.project)) and os.path.isabs(os.path.expanduser(x.project)):
+    d["project"] = os.path.expanduser(x.project)
+if not d.get("project"):
+    try:
+        d["project"] = os.readlink(f"/proc/{os.environ['CLAUDE_PID']}/cwd")
+    except Exception:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        d["project"] = r.stdout.strip() if r.returncode == 0 else os.getcwd()
+
+save(x.id, d)
+sweep()

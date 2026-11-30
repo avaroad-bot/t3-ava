@@ -1,0 +1,557 @@
+From ce184d260349e40bbd43b328424f78d7ed1608f2 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:20 +0000
+Subject: [PATCH 30/33] t3-ava: drag chats across sections and two-way sync
+
+---
+ apps/web/src/components/Sidebar.tsx           |  77 +++++++++-
+ .../sidebar/SidebarProjectFolderHeader.tsx    |  15 +-
+ .../web/src/hooks/useAvaSidebarLayout.test.ts |  64 ++++++++-
+ apps/web/src/hooks/useAvaSidebarLayout.ts     | 134 +++++++++++++++++-
+ apps/web/src/uiStateStore.ts                  |  30 ++++
+ packages/contracts/src/settings.ts            |   3 +-
+ 6 files changed, 312 insertions(+), 11 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index e13a9ccb8c..799d8d58c0 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -147,6 +147,7 @@ import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
+ import { registerSettleAndAdvance } from "../settleAndAdvance";
+ import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+ import { persistClientSettingsPatch, useClientSettings } from "../hooks/useSettings";
++import { pushAvaSidebarLayoutToServer } from "../hooks/useAvaSidebarLayout";
+ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
+ import { useLocalStorage } from "../hooks/useLocalStorage";
+ import { useNowMinute } from "../hooks/useNowMinute";
+@@ -1023,6 +1024,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         nextOverrides = withProjectGroupingOverride(nextOverrides, key, override);
+       }
+       void persistClientSettingsPatch({ sidebarProjectGroupingOverrides: nextOverrides });
++      pushAvaSidebarLayoutToServer({ overrides: nextOverrides });
+     },
+   );
+   const forkSidebarThread = useStableCallback(
+@@ -1173,6 +1175,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     readonly occurredAt: string;
+     readonly activationY: number | null;
+     readonly targetSection: SidebarSection | null;
++    readonly overKey: string | null;
+     readonly contextDrag: boolean;
+   } | null>(null);
+   const dragSensorRef = useRef<SidebarPointerSensor | null>(null);
+@@ -1430,7 +1433,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       const nextOrder = orderedGroups.flatMap(projectFolderOrderKeys);
+       const seen = new Set(nextOrder);
+       const preserved = useUiStateStore.getState().projectOrder.filter((key) => !seen.has(key));
+-      setProjectOrder([...nextOrder, ...preserved]);
++      const mergedOrder = [...nextOrder, ...preserved];
++      setProjectOrder(mergedOrder);
++      pushAvaSidebarLayoutToServer({
++        projectOrder: mergedOrder,
++        sidebarProjectSortOrder: "manual",
++      });
+     },
+   );
+   const startProjectFolderDrag = useStableCallback(
+@@ -2309,6 +2317,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       activeKey,
+       activeSection,
+       targetSection: activeSection,
++      overKey: null,
+       contextDrag: false,
+       occurredAt: new Date().toISOString(),
+       activationY:
+@@ -2424,13 +2433,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     listMotionRef.current?.update(listMotionPass.animate && shelvesUnchanged);
+   }, [listMotionPass, shelfExpansionKey]);
+   const handleThreadDragOver = (event: DragOverEvent) => {
+-    const target = event.over
+-      ? resolveSidebarDropTarget(sidebarListItems, String(event.active.id), String(event.over.id))
++    const overKey = event.over ? String(event.over.id) : null;
++    const target = overKey
++      ? resolveSidebarDropTarget(sidebarListItems, String(event.active.id), overKey)
+       : null;
+     setDragState((current) =>
+       current === null || current.activeKey !== String(event.active.id)
+         ? current
+-        : { ...current, targetSection: target?.section ?? null },
++        : { ...current, targetSection: target?.section ?? null, overKey },
+     );
+   };
+   const sortableIds = sidebarListItems.map(sidebarListItemId);
+@@ -2466,6 +2476,31 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const draggedThreadKey = dragState?.activeKey;
+   const draggedFromSection = dragState?.activeSection;
+   const dragActivationY = dragState?.activationY;
++  const resolveDropFolderKey = (id: string | null | undefined): string | undefined => {
++    if (!id) return undefined;
++    if (id.startsWith("folder:")) return id.slice("folder:".length);
++    return folderKeyByThreadKey.get(id);
++  };
++  const crossSectionDropFolderKey = (() => {
++    if (
++      projectFolders === null ||
++      isContextDrag ||
++      dragState === null ||
++      dragState.activeSection !== "active"
++    ) {
++      return null;
++    }
++    const sourceFolderKey = folderKeyByThreadKey.get(dragState.activeKey);
++    const overFolderKey = resolveDropFolderKey(dragState.overKey);
++    if (
++      sourceFolderKey === undefined ||
++      overFolderKey === undefined ||
++      sourceFolderKey === overFolderKey
++    ) {
++      return null;
++    }
++    return overFolderKey;
++  })();
+   const dndCollisionDetection = (() => {
+     if (draggedThreadKey === undefined || draggedFromSection === undefined)
+       return createSidebarCollisionDetection(() => true);
+@@ -2473,7 +2508,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       const draggedFolderKey =
+         draggedFromSection === "active" ? folderKeyByThreadKey.get(draggedThreadKey) : undefined;
+       return createFolderCollisionDetection(
+-        (id) => draggedFolderKey !== undefined && folderKeyByThreadKey.get(id) === draggedFolderKey,
++        (id) =>
++          draggedFolderKey !== undefined &&
++          (folderKeyByThreadKey.has(id) || id.startsWith("folder:")),
+       );
+     }
+     const source = threadByKey.get(draggedThreadKey);
+@@ -2517,7 +2554,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     if (projectFolders !== null) {
+       const overKey = String(event.over.id);
+       const folderKey = activeSection === "active" ? folderKeyByThreadKey.get(activeKey) : undefined;
+-      if (folderKey === undefined || folderKeyByThreadKey.get(overKey) !== folderKey) return;
++      const targetFolderKey = resolveDropFolderKey(overKey);
++      if (folderKey === undefined || targetFolderKey === undefined) return;
++      if (targetFolderKey !== folderKey) {
++        const targetFolder = projectFolders.find((f) => f.group.projectKey === targetFolderKey);
++        const sourceProject = projectByKey.get(
++          `${activeThread.environmentId}:${activeThread.projectId}`,
++        );
++        if (!targetFolder || !sourceProject) return;
++        const targetSectionName =
++          parseSidebarProjectSectionOverride(targetFolder.group.projectKey) ??
++          targetFolder.group.displayName;
++        const sourcePhysicalKey = derivePhysicalProjectKey(sourceProject);
++        const targetKeys =
++          parseSidebarProjectSectionOverride(targetFolder.group.projectKey) !== null
++            ? []
++            : projectFolderOrderKeys(targetFolder.group);
++        setThreadParent(activeKey, null);
++        moveProjectKeysToSection([...targetKeys, sourcePhysicalKey], targetSectionName);
++        return;
++      }
+       targetSection = "active";
+       plan = planFolderThreadDrop({
+         activeKey,
+@@ -3307,10 +3363,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         if (clicked.value.startsWith("move-under:")) {
+           if (clicked.value === "move-under:top") {
+             setThreadParent(threadKey, null);
++            pushAvaSidebarLayoutToServer({
++              threadParentByKey: useUiStateStore.getState().threadParentByKey,
++            });
+             return;
+           }
+           if (clicked.value.startsWith("move-under:thread:")) {
+             setThreadParent(threadKey, clicked.value.slice("move-under:thread:".length));
++            pushAvaSidebarLayoutToServer({
++              threadParentByKey: useUiStateStore.getState().threadParentByKey,
++            });
+           }
+           return;
+         }
+@@ -4261,6 +4323,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                               onContextMenu={handleProjectFolderContextMenu}
+                               onDragStart={startProjectFolderDrag}
+                               isDragging={folderDrag?.draggedKey === folder.group.projectKey}
++                              isThreadDropTarget={
++                                crossSectionDropFolderKey === folder.group.projectKey
++                              }
+                               quietRows={quietSidebarRows}
+                             />,
+                           );
+diff --git a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+index 99dfbd204e..827a97cd9d 100644
+--- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+@@ -1,3 +1,4 @@
++import { useDroppable } from "@dnd-kit/core";
+ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+ import type { ContextMenuSource } from "@t3tools/contracts";
+@@ -53,13 +54,23 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+   onDragStart?: ((group: SidebarProjectSnapshot, event: PointerEvent) => void) | undefined;
+   /** True while this folder is being dragged. */
+   isDragging?: boolean | undefined;
++  /** True while a dragged chat is hovering this folder to move into its section. */
++  isThreadDropTarget?: boolean | undefined;
+   /** Hide project icons and quiet Done/Working indicators. */
+   quietRows?: boolean | undefined;
+ }) {
+   const gt = useGT();
+   const m = useMessages();
+-  const { group, collapsed, hiddenThreads, isDragging = false, quietRows = false } = props;
++  const {
++    group,
++    collapsed,
++    hiddenThreads,
++    isDragging = false,
++    isThreadDropTarget = false,
++    quietRows = false,
++  } = props;
+   const rowId = sidebarFolderRowId(group.projectKey);
++  const { setNodeRef: setDropRef } = useDroppable({ id: rowId });
+   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+   const rawDot = collapsed
+     ? resolveSidebarFolderDot(
+@@ -86,6 +97,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+   );
+   return (
+     <li
++      ref={setDropRef}
+       data-testid="sidebar-project-folder"
+       data-folder-project-key={group.projectKey}
+       data-folder-archived={group.archived ? "true" : "false"}
+@@ -115,6 +127,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+           "flex w-full cursor-pointer select-none items-center rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+           quietRows ? "h-7 gap-1.5" : "h-8 gap-2.5",
+           isDragging && "bg-sidebar-row-active/60 opacity-60",
++          isThreadDropTarget && "bg-primary/10 text-sidebar-foreground ring-1 ring-inset ring-primary/60",
+         )}
+       >
+         {quietRows ? null : <ProjectFavicon project={group} className="size-4 shrink-0" />}
+diff --git a/apps/web/src/hooks/useAvaSidebarLayout.test.ts b/apps/web/src/hooks/useAvaSidebarLayout.test.ts
+index 33316542a9..a5edc16e2e 100644
+--- a/apps/web/src/hooks/useAvaSidebarLayout.test.ts
++++ b/apps/web/src/hooks/useAvaSidebarLayout.test.ts
+@@ -1,6 +1,9 @@
+ import { EnvironmentId, ProjectId, type AvaSidebarLayout } from "@t3tools/contracts";
+ import { describe, expect, it } from "vite-plus/test";
+-import { resolveAvaSidebarLayout } from "./useAvaSidebarLayout";
++import {
++  buildAvaSidebarLayoutFromClient,
++  resolveAvaSidebarLayout,
++} from "./useAvaSidebarLayout";
+ 
+ const awsEnv = EnvironmentId.make("aws-ava");
+ const macEnv = EnvironmentId.make("laptop");
+@@ -67,4 +70,63 @@ describe("resolveAvaSidebarLayout", () => {
+       "laptop:/Users/me/mac-proj",
+     ]);
+   });
++
++  it("serializes client manual section order and thread nesting for two-way server sync", () => {
++    const projects = [
++      {
++        environmentId: awsEnv,
++        id: ProjectId.make("p-alpha"),
++        title: "alpha-app",
++        workspaceRoot: "/home/dev/alpha-app",
++      },
++      {
++        environmentId: awsEnv,
++        id: ProjectId.make("p-ctrl"),
++        title: "Primary",
++        workspaceRoot: "/home/dev/workspace",
++      },
++      {
++        environmentId: macEnv,
++        id: ProjectId.make("p-mac"),
++        title: "Mac",
++        workspaceRoot: "/Users/me/mac",
++      },
++    ];
++
++    const serialized = buildAvaSidebarLayoutFromClient({
++      environmentId: awsEnv,
++      projects,
++      overrides: {
++        "remote-box:/home/dev/alpha-app": "section:Backend Apps",
++        "remote-box:/home/dev/workspace": "section:Primary",
++      },
++      projectOrder: ["remote-box:/home/dev/workspace", "remote-box:/home/dev/alpha-app"],
++      boringSidebarEnabled: true,
++      sidebarProjectSortOrder: "manual",
++      threadParentByKey: {
++        "remote-box:child-1": "remote-box:parent-1",
++        "laptop:other-child": "laptop:other-parent",
++      },
++    });
++
++    expect(serialized).toEqual({
++      sections: [
++        {
++          name: "Primary",
++          projectIds: [ProjectId.make("p-ctrl")],
++          workspaceRoots: ["/home/dev/workspace"],
++        },
++        {
++          name: "Backend Apps",
++          projectIds: [ProjectId.make("p-alpha")],
++          workspaceRoots: ["/home/dev/alpha-app"],
++        },
++      ],
++      boringSidebarEnabled: true,
++      sidebarProjectSortOrder: "manual",
++      threadParentByKey: {
++        "remote-box:child-1": "remote-box:parent-1",
++      },
++    });
++  });
+ });
+diff --git a/apps/web/src/hooks/useAvaSidebarLayout.ts b/apps/web/src/hooks/useAvaSidebarLayout.ts
+index 6d2bbdb7e5..f390ad9b7a 100644
+--- a/apps/web/src/hooks/useAvaSidebarLayout.ts
++++ b/apps/web/src/hooks/useAvaSidebarLayout.ts
+@@ -2,9 +2,11 @@ import {
+   formatSidebarProjectSectionOverride,
+   parseSidebarProjectSectionOverride,
+   type AvaSidebarLayout,
++  type AvaSidebarSection,
+   type ClientSettingsPatch,
+   type EnvironmentId,
+   type SidebarProjectGroupingOverride,
++  type SidebarProjectSortOrder,
+ } from "@t3tools/contracts";
+ import {
+   derivePhysicalProjectKey,
+@@ -12,9 +14,10 @@ import {
+ } from "@t3tools/client-runtime/state/project-grouping";
+ import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
+ import { normalizeProjectPathForComparison } from "@t3tools/client-runtime/state/projects";
++import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+ import { appAtomRegistry } from "../rpc/atomRegistry";
+ import { readProjects, subscribeProjects } from "../state/entities";
+-import { environmentServerConfigsAtom } from "../state/server";
++import { environmentServerConfigsAtom, serverEnvironment } from "../state/server";
+ import { useUiStateStore } from "../uiStateStore";
+ import { getClientSettingsSnapshot, persistClientSettingsPatch } from "./useSettings";
+ 
+@@ -164,11 +167,140 @@ function adoptAvaSidebarLayouts(): void {
+     if (layout.sections.length > 0 && resolved.matchedProjectCount === 0) continue;
+ 
+     useUiStateStore.getState().setProjectOrder(resolved.projectOrder);
++    if (layout.threadParentByKey !== undefined) {
++      useUiStateStore
++        .getState()
++        .setThreadParentMap(`${environmentId}:`, layout.threadParentByKey);
++    }
+     void persistClientSettingsPatch(resolved.clientSettingsPatch);
+     writeAppliedGeneration(storageKey, setAt);
+   }
+ }
+ 
++export function buildAvaSidebarLayoutFromClient(input: {
++  readonly environmentId: EnvironmentId;
++  readonly projects: ReadonlyArray<
++    Pick<EnvironmentProject, "environmentId" | "id" | "title" | "workspaceRoot">
++  >;
++  readonly overrides: Readonly<Record<string, SidebarProjectGroupingOverride>>;
++  readonly projectOrder: ReadonlyArray<string>;
++  readonly boringSidebarEnabled: boolean;
++  readonly sidebarProjectSortOrder: SidebarProjectSortOrder;
++  readonly threadParentByKey: Readonly<Record<string, string>>;
++}): AvaSidebarLayout {
++  const envProjects = input.projects.filter(
++    (project) => project.environmentId === input.environmentId,
++  );
++  const orderRank = new Map<string, number>();
++  input.projectOrder.forEach((key, index) => {
++    if (!orderRank.has(key)) orderRank.set(key, index);
++  });
++
++  const sortedProjects = [...envProjects].sort((left, right) => {
++    const leftRank = orderRank.get(getProjectOrderKey(left)) ?? Number.MAX_SAFE_INTEGER;
++    const rightRank = orderRank.get(getProjectOrderKey(right)) ?? Number.MAX_SAFE_INTEGER;
++    return leftRank - rightRank;
++  });
++
++  const sectionOrder: string[] = [];
++  const sectionByName = new Map<string, { projectIds: Array<EnvironmentProject["id"]>; workspaceRoots: string[] }>();
++
++  for (const project of sortedProjects) {
++    const physicalKey = derivePhysicalProjectKey(project);
++    const sectionName =
++      parseSidebarProjectSectionOverride(input.overrides[physicalKey]) ?? project.title;
++    let bucket = sectionByName.get(sectionName);
++    if (!bucket) {
++      bucket = { projectIds: [], workspaceRoots: [] };
++      sectionByName.set(sectionName, bucket);
++      sectionOrder.push(sectionName);
++    }
++    bucket.projectIds.push(project.id);
++    bucket.workspaceRoots.push(project.workspaceRoot);
++  }
++
++  const sections: AvaSidebarSection[] = sectionOrder.map((name) => {
++    const bucket = sectionByName.get(name)!;
++    return {
++      name,
++      projectIds: bucket.projectIds,
++      workspaceRoots: bucket.workspaceRoots,
++    };
++  });
++
++  const envPrefix = `${input.environmentId}:`;
++  const envThreadParents: Record<string, string> = {};
++  for (const [childKey, parentKey] of Object.entries(input.threadParentByKey)) {
++    if (childKey.startsWith(envPrefix) && parentKey.startsWith(envPrefix)) {
++      envThreadParents[childKey] = parentKey;
++    }
++  }
++
++  return {
++    sections,
++    boringSidebarEnabled: input.boringSidebarEnabled,
++    sidebarProjectSortOrder: input.sidebarProjectSortOrder,
++    threadParentByKey: envThreadParents,
++  };
++}
++
++export function pushAvaSidebarLayoutToServer(input: {
++  readonly environmentIds?: ReadonlyArray<EnvironmentId>;
++  readonly overrides?: Readonly<Record<string, SidebarProjectGroupingOverride>>;
++  readonly projectOrder?: ReadonlyArray<string>;
++  readonly boringSidebarEnabled?: boolean;
++  readonly sidebarProjectSortOrder?: SidebarProjectSortOrder;
++  readonly threadParentByKey?: Readonly<Record<string, string>>;
++}): void {
++  if (typeof window === "undefined") return;
++  const configs = appAtomRegistry.get(environmentServerConfigsAtom);
++  const projects = readProjects();
++  const clientSettings = getClientSettingsSnapshot();
++  const uiState = useUiStateStore.getState();
++
++  const overrides = input.overrides ?? clientSettings.sidebarProjectGroupingOverrides;
++  const projectOrder = input.projectOrder ?? uiState.projectOrder;
++  const boringSidebarEnabled = input.boringSidebarEnabled ?? clientSettings.boringSidebarEnabled;
++  const sidebarProjectSortOrder =
++    input.sidebarProjectSortOrder ?? clientSettings.sidebarProjectSortOrder;
++  const threadParentByKey = input.threadParentByKey ?? uiState.threadParentByKey;
++
++  const targetEnvIds =
++    input.environmentIds !== undefined
++      ? [...new Set(input.environmentIds)]
++      : [...configs.entries()].filter(([, config]) => config !== null).map(([id]) => id);
++
++  for (const environmentId of targetEnvIds) {
++    if (!configs.get(environmentId)) continue;
++    const layout = buildAvaSidebarLayoutFromClient({
++      environmentId,
++      projects,
++      overrides,
++      projectOrder,
++      boringSidebarEnabled,
++      sidebarProjectSortOrder,
++      threadParentByKey,
++    });
++    const setAt = new Date().toISOString();
++    const storageKey = `${APPLIED_SIDEBAR_LAYOUT_STORAGE_PREFIX}${environmentId}`;
++    writeAppliedGeneration(storageKey, setAt);
++    void runAtomCommand(
++      appAtomRegistry,
++      serverEnvironment.updateSettings,
++      {
++        environmentId,
++        input: {
++          patch: {
++            avaSidebarLayout: layout,
++            avaSidebarLayoutSetAt: setAt,
++          },
++        },
++      },
++      { reportFailure: false },
++    );
++  }
++}
++
+ export function startAvaSidebarLayoutAdoption(): () => void {
+   const unsubscribes = [
+     appAtomRegistry.subscribe(environmentServerConfigsAtom, adoptAvaSidebarLayouts),
+diff --git a/apps/web/src/uiStateStore.ts b/apps/web/src/uiStateStore.ts
+index 6d26841713..074cbb7209 100644
+--- a/apps/web/src/uiStateStore.ts
++++ b/apps/web/src/uiStateStore.ts
+@@ -445,6 +445,33 @@ export function setThreadParent(
+   };
+ }
+ 
++export function setThreadParentMap(
++  state: UiState,
++  environmentPrefix: string,
++  entries: Readonly<Record<string, string>>,
++): UiState {
++  const next: Record<string, string> = {};
++  for (const [key, parent] of Object.entries(state.threadParentByKey)) {
++    if (!key.startsWith(environmentPrefix)) {
++      next[key] = parent;
++    }
++  }
++  let working: UiState = { ...state, threadParentByKey: next };
++  for (const [childKey, parentKey] of Object.entries(entries)) {
++    if (!childKey.startsWith(environmentPrefix)) continue;
++    working = setThreadParent(working, childKey, parentKey);
++  }
++  const prevEntries = Object.entries(state.threadParentByKey);
++  const nextEntries = Object.entries(working.threadParentByKey);
++  if (
++    prevEntries.length === nextEntries.length &&
++    prevEntries.every(([key, value]) => working.threadParentByKey[key] === value)
++  ) {
++    return state;
++  }
++  return working;
++}
++
+ export function togglePinnedMessage(
+   state: UiState,
+   threadKey: string,
+@@ -471,6 +498,7 @@ interface UiStateStore extends UiState {
+   markThreadVisited: (threadId: string, visitedAt: string) => void;
+   markThreadUnread: (threadId: string, latestTurnCompletedAt: string | null | undefined) => void;
+   setThreadParent: (childKey: string, parentKey: string | null) => void;
++  setThreadParentMap: (environmentPrefix: string, entries: Readonly<Record<string, string>>) => void;
+   togglePinnedMessage: (threadKey: string, messageId: string) => void;
+   setDefaultAdvertisedEndpointKey: (key: string | null) => void;
+   setSidebarProjectScopeKeys: (projectKeys: readonly string[]) => void;
+@@ -492,6 +520,8 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
+     set((state) => markThreadUnread(state, threadId, latestTurnCompletedAt)),
+   setThreadParent: (childKey, parentKey) =>
+     set((state) => setThreadParent(state, childKey, parentKey)),
++  setThreadParentMap: (environmentPrefix, entries) =>
++    set((state) => setThreadParentMap(state, environmentPrefix, entries)),
+   togglePinnedMessage: (threadKey, messageId) =>
+     set((state) => togglePinnedMessage(state, threadKey, messageId)),
+   setDefaultAdvertisedEndpointKey: (key) =>
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index d7a573efac..abbd9708b1 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -101,6 +101,7 @@ export const AvaSidebarLayout = Schema.Struct({
+   sections: Schema.Array(AvaSidebarSection).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+   boringSidebarEnabled: Schema.optionalKey(Schema.Boolean),
+   sidebarProjectSortOrder: Schema.optionalKey(SidebarProjectSortOrder),
++  threadParentByKey: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+ });
+ export type AvaSidebarLayout = typeof AvaSidebarLayout.Type;
+ 
+@@ -2121,8 +2122,6 @@ export const ClientServerSettingsPatch = ServerSettingsPatch.mapFields(
+     "defaultThemeSetAt",
+     "defaultAppearance",
+     "defaultAppearanceSetAt",
+-    "avaSidebarLayout",
+-    "avaSidebarLayoutSetAt",
+   ]),
+ );
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,105 @@
+From ca193b429d86112fe10ea59fcc4f3a906beee485 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:17 +0000
+Subject: [PATCH 22/33] t3-ava: bump default font sizes by one zoom step
+
+---
+ apps/web/src/hooks/useSettings.ts  | 32 +++++++++++++++++++++++++++++-
+ packages/contracts/src/settings.ts | 16 +++++++--------
+ 2 files changed, 39 insertions(+), 9 deletions(-)
+
+diff --git a/apps/web/src/hooks/useSettings.ts b/apps/web/src/hooks/useSettings.ts
+index 17618b114c..18145d30a8 100644
+--- a/apps/web/src/hooks/useSettings.ts
++++ b/apps/web/src/hooks/useSettings.ts
+@@ -155,7 +155,37 @@ async function hydrateClientSettings(): Promise<void> {
+         return;
+       }
+       if (persistedSettings) {
+-        replaceClientSettingsSnapshot({ ...DEFAULT_CLIENT_SETTINGS, ...persistedSettings });
++        let hydrated: ClientSettings = { ...DEFAULT_CLIENT_SETTINGS, ...persistedSettings };
++        let upgradedFonts = false;
++        if (typeof window !== "undefined") {
++          try {
++            const migrationKey = "t3ava:font-defaults-v1";
++            if (window.localStorage.getItem(migrationKey) === null) {
++              if (
++                hydrated.fontSizeInterface === 16 &&
++                hydrated.fontSizePrompt === 14 &&
++                hydrated.fontSizeCode === 13 &&
++                hydrated.fontSizeTerminal === 12
++              ) {
++                hydrated = {
++                  ...hydrated,
++                  fontSizeInterface: DEFAULT_CLIENT_SETTINGS.fontSizeInterface,
++                  fontSizePrompt: DEFAULT_CLIENT_SETTINGS.fontSizePrompt,
++                  fontSizeCode: DEFAULT_CLIENT_SETTINGS.fontSizeCode,
++                  fontSizeTerminal: DEFAULT_CLIENT_SETTINGS.fontSizeTerminal,
++                };
++                upgradedFonts = true;
++              }
++              window.localStorage.setItem(migrationKey, "1");
++            }
++          } catch {}
++        }
++        replaceClientSettingsSnapshot(hydrated);
++        if (upgradedFonts) {
++          void ensureLocalApi()
++            .persistence.setClientSettings(hydrated)
++            .catch(() => undefined);
++        }
+       }
+       unsubscribeOtherTabClientSettings ??= subscribeBrowserClientSettingsWrites(
+         refreshClientSettingsFromOtherTab,
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index e8b4885e40..d7a573efac 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -218,36 +218,36 @@ export type PanelAnimationDurationMs = typeof PanelAnimationDurationMs.Type;
+ const DEFAULT_PANEL_ANIMATION_DURATION_MS: PanelAnimationDurationMs = 0;
+ 
+ export const MIN_INTERFACE_FONT_SIZE = 12;
+-export const MAX_INTERFACE_FONT_SIZE = 20;
++export const MAX_INTERFACE_FONT_SIZE = 24;
+ export const InterfaceFontSize = Schema.Int.check(
+   Schema.isBetween({ minimum: MIN_INTERFACE_FONT_SIZE, maximum: MAX_INTERFACE_FONT_SIZE }),
+ );
+ export type InterfaceFontSize = typeof InterfaceFontSize.Type;
+-export const DEFAULT_INTERFACE_FONT_SIZE: InterfaceFontSize = 16;
++export const DEFAULT_INTERFACE_FONT_SIZE: InterfaceFontSize = 18;
+ 
+ export const MIN_PROMPT_FONT_SIZE = 12;
+-export const MAX_PROMPT_FONT_SIZE = 20;
++export const MAX_PROMPT_FONT_SIZE = 24;
+ export const PromptFontSize = Schema.Int.check(
+   Schema.isBetween({ minimum: MIN_PROMPT_FONT_SIZE, maximum: MAX_PROMPT_FONT_SIZE }),
+ );
+ export type PromptFontSize = typeof PromptFontSize.Type;
+-export const DEFAULT_PROMPT_FONT_SIZE: PromptFontSize = 14;
++export const DEFAULT_PROMPT_FONT_SIZE: PromptFontSize = 16;
+ 
+ export const MIN_CODE_FONT_SIZE = 10;
+-export const MAX_CODE_FONT_SIZE = 18;
++export const MAX_CODE_FONT_SIZE = 22;
+ export const CodeFontSize = Schema.Int.check(
+   Schema.isBetween({ minimum: MIN_CODE_FONT_SIZE, maximum: MAX_CODE_FONT_SIZE }),
+ );
+ export type CodeFontSize = typeof CodeFontSize.Type;
+-export const DEFAULT_CODE_FONT_SIZE: CodeFontSize = 13;
++export const DEFAULT_CODE_FONT_SIZE: CodeFontSize = 15;
+ 
+ export const MIN_TERMINAL_FONT_SIZE = 8;
+-export const MAX_TERMINAL_FONT_SIZE = 20;
++export const MAX_TERMINAL_FONT_SIZE = 24;
+ export const TerminalFontSize = Schema.Int.check(
+   Schema.isBetween({ minimum: MIN_TERMINAL_FONT_SIZE, maximum: MAX_TERMINAL_FONT_SIZE }),
+ );
+ export type TerminalFontSize = typeof TerminalFontSize.Type;
+-const DEFAULT_TERMINAL_FONT_SIZE: TerminalFontSize = 12;
++const DEFAULT_TERMINAL_FONT_SIZE: TerminalFontSize = 13;
+ 
+ // "artwork" follows the running channel and shows nothing on Latest. The fixed artwork
+ // modes let any channel opt into a specific channel's art.
+-- 
+2.43.0
+

@@ -1,0 +1,500 @@
+From 69ac155dc501ef3118d9299874e855c07ce40649 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:12 +0000
+Subject: [PATCH 03/33] t3-ava: own named sections for grouping projects
+
+---
+ .../settings/ProjectSettingsPanel.tsx         | 147 ++++++++++++++----
+ apps/web/src/sidebarProjectGrouping.ts        |  28 +++-
+ .../src/state/projectGrouping.test.ts         |  39 +++++
+ .../src/state/projectGrouping.ts              |  50 ++++--
+ packages/contracts/src/settings.ts            |  40 ++++-
+ 5 files changed, 252 insertions(+), 52 deletions(-)
+
+diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
+index d10dfaaa8f..88ff0384a5 100644
+--- a/apps/web/src/components/settings/ProjectSettingsPanel.tsx
++++ b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
+@@ -7,7 +7,13 @@ import { useEnvironmentsWithScope } from "../../state/session";
+ import { mapAtomCommandResult, settlePromise } from "@t3tools/client-runtime/state/runtime";
+ import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+ import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
+-import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
++import {
++  formatSidebarProjectSectionOverride,
++  parseSidebarProjectSectionOverride,
++  type EnvironmentId,
++  type SidebarProjectGroupingMode,
++  type SidebarProjectGroupingOverride,
++} from "@t3tools/contracts";
+ import {
+   checkProjectAccess,
+   reportProjectFailure,
+@@ -25,6 +31,7 @@ import { persistClientSettingsUpdate, useClientSettings } from "../../hooks/useS
+ import { readLocalApi } from "../../localApi";
+ import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
+ import {
++  listNamedProjectSections,
+   PROJECT_GROUPING_MODE_LABELS,
+   withProjectGroupingOverride,
+   type SidebarProjectGroupMember,
+@@ -73,12 +80,17 @@ const ProjectIconPickerDialog = lazy(() =>
+   })),
+ );
+ 
+-function isGroupingSelection(value: unknown): value is SidebarProjectGroupingMode | "inherit" {
++const NEW_SECTION_VALUE = "__new_section__" as const;
++
++function isGroupingSelection(
++  value: unknown,
++): value is SidebarProjectGroupingOverride | "inherit" {
+   return (
+     value === "inherit" ||
+     value === "repository" ||
+     value === "repository_path" ||
+-    value === "separate"
++    value === "separate" ||
++    parseSidebarProjectSectionOverride(typeof value === "string" ? value : null) !== null
+   );
+ }
+ 
+@@ -88,34 +100,101 @@ function CheckoutGroupingSelect({ member }: { member: SidebarProjectGroupMember
+   const m = useMessages();
+   const overrideKey = derivePhysicalProjectKey(member);
+   const globalMode = useClientSettings((settings) => settings.sidebarProjectGroupingMode);
+-  const selection = useClientSettings(
+-    (settings) => settings.sidebarProjectGroupingOverrides?.[overrideKey] ?? "inherit",
+-  );
++  const overrides = useClientSettings((settings) => settings.sidebarProjectGroupingOverrides);
++  const selection = overrides?.[overrideKey] ?? "inherit";
++  const existingSections = listNamedProjectSections(overrides);
++  const currentSection = parseSidebarProjectSectionOverride(selection);
++  const [creatingSection, setCreatingSection] = useState(false);
++  const [sectionDraft, setSectionDraft] = useState("");
++
++  const saveSelection = (nextSelection: SidebarProjectGroupingOverride | "inherit") => {
++    persistClientSettingsUpdate((current) => ({
++      ...current,
++      sidebarProjectGroupingOverrides: withProjectGroupingOverride(
++        current.sidebarProjectGroupingOverrides,
++        overrideKey,
++        nextSelection,
++      ),
++    })).catch((error) => {
++      console.error("Failed to save checkout grouping rule", error);
++      toastManager.add(
++        stackedThreadToast({
++          type: "error",
++          title: gt("Could not save grouping rule"),
++          description:
++            error instanceof Error
++              ? (thrownErrorMessage(error, resolveMessage) ?? error.message)
++              : gt("An error occurred."),
++        }),
++      );
++    });
++  };
++
++  const commitNewSection = () => {
++    const formatted = formatSidebarProjectSectionOverride(sectionDraft);
++    if (!formatted) return;
++    setCreatingSection(false);
++    setSectionDraft("");
++    saveSelection(formatted);
++  };
++
++  if (creatingSection) {
++    return (
++      <form
++        className="flex items-center gap-1.5"
++        onSubmit={(event) => {
++          event.preventDefault();
++          commitNewSection();
++        }}
++      >
++        <Input
++          size="sm"
++          autoFocus
++          value={sectionDraft}
++          onChange={(event) => setSectionDraft(event.target.value)}
++          onKeyDown={(event) => {
++            if (event.key === "Escape") {
++              event.preventDefault();
++              setCreatingSection(false);
++              setSectionDraft("");
++            }
++          }}
++          placeholder={gt("Section name")}
++          aria-label={gt("Section name")}
++        />
++        <Button
++          size="sm"
++          type="submit"
++          disabled={formatSidebarProjectSectionOverride(sectionDraft) === null}
++        >
++          <T>Save</T>
++        </Button>
++        <Button
++          size="sm"
++          type="button"
++          variant="outline"
++          onClick={() => {
++            setCreatingSection(false);
++            setSectionDraft("");
++          }}
++        >
++          <T>Cancel</T>
++        </Button>
++      </form>
++    );
++  }
++
+   return (
+     <Select
+       value={selection}
+       onValueChange={(value) => {
++        if (value === NEW_SECTION_VALUE) {
++          setSectionDraft(currentSection ?? "");
++          setCreatingSection(true);
++          return;
++        }
+         if (!isGroupingSelection(value)) return;
+-        persistClientSettingsUpdate((current) => ({
+-          ...current,
+-          sidebarProjectGroupingOverrides: withProjectGroupingOverride(
+-            current.sidebarProjectGroupingOverrides,
+-            overrideKey,
+-            value,
+-          ),
+-        })).catch((error) => {
+-          console.error("Failed to save checkout grouping rule", error);
+-          toastManager.add(
+-            stackedThreadToast({
+-              type: "error",
+-              title: gt("Could not save grouping rule"),
+-              description:
+-                error instanceof Error
+-                  ? (thrownErrorMessage(error, resolveMessage) ?? error.message)
+-                  : gt("An error occurred."),
+-            }),
+-          );
+-        });
++        saveSelection(value);
+       }}
+     >
+       <SelectTrigger
+@@ -130,7 +209,9 @@ function CheckoutGroupingSelect({ member }: { member: SidebarProjectGroupMember
+         <SelectValue>
+           {selection === "inherit"
+             ? gt("Default ({mode})", { mode: m(PROJECT_GROUPING_MODE_LABELS[globalMode]) })
+-            : m(PROJECT_GROUPING_MODE_LABELS[selection])}
++            : currentSection !== null
++              ? gt("Section: {name}", { name: currentSection })
++              : m(PROJECT_GROUPING_MODE_LABELS[selection as SidebarProjectGroupingMode])}
+         </SelectValue>
+       </SelectTrigger>
+       <SelectPopup align="end" alignItemWithTrigger={false}>
+@@ -146,6 +227,18 @@ function CheckoutGroupingSelect({ member }: { member: SidebarProjectGroupMember
+         <SelectItem hideIndicator value="separate">
+           {m(PROJECT_GROUPING_MODE_LABELS.separate)}
+         </SelectItem>
++        {existingSections.map((name) => (
++          <SelectItem
++            key={name}
++            hideIndicator
++            value={formatSidebarProjectSectionOverride(name)!}
++          >
++            {gt("Section: {name}", { name })}
++          </SelectItem>
++        ))}
++        <SelectItem hideIndicator value={NEW_SECTION_VALUE}>
++          <T>New section…</T>
++        </SelectItem>
+       </SelectPopup>
+     </Select>
+   );
+diff --git a/apps/web/src/sidebarProjectGrouping.ts b/apps/web/src/sidebarProjectGrouping.ts
+index aaf4bcf57b..c2da8b5dc9 100644
+--- a/apps/web/src/sidebarProjectGrouping.ts
++++ b/apps/web/src/sidebarProjectGrouping.ts
+@@ -1,7 +1,9 @@
+-import type {
+-  EnvironmentId,
+-  ScopedProjectRef,
+-  SidebarProjectGroupingMode,
++import {
++  parseSidebarProjectSectionOverride,
++  type EnvironmentId,
++  type ScopedProjectRef,
++  type SidebarProjectGroupingMode,
++  type SidebarProjectGroupingOverride,
+ } from "@t3tools/contracts";
+ import {
+   buildProjectGroups,
+@@ -23,16 +25,28 @@ export const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, st
+ };
+ 
+ export function withProjectGroupingOverride(
+-  overrides: Readonly<Record<string, SidebarProjectGroupingMode>> | undefined,
++  overrides: Readonly<Record<string, SidebarProjectGroupingOverride>> | undefined,
+   overrideKey: string,
+-  selection: SidebarProjectGroupingMode | "inherit",
+-): Record<string, SidebarProjectGroupingMode> {
++  selection: SidebarProjectGroupingOverride | "inherit",
++): Record<string, SidebarProjectGroupingOverride> {
+   const next = { ...overrides };
+   if (selection === "inherit") delete next[overrideKey];
+   else next[overrideKey] = selection;
+   return next;
+ }
+ 
++export function listNamedProjectSections(
++  overrides: Readonly<Record<string, SidebarProjectGroupingOverride>> | undefined,
++): string[] {
++  if (!overrides) return [];
++  const seen = new Set<string>();
++  for (const value of Object.values(overrides)) {
++    const name = parseSidebarProjectSectionOverride(value);
++    if (name !== null) seen.add(name);
++  }
++  return [...seen].toSorted((left, right) => left.localeCompare(right));
++}
++
+ export type EnvironmentPresence = "local-only" | "remote-only" | "mixed";
+ 
+ export interface SidebarProjectGroupMember extends Project {
+diff --git a/packages/client-runtime/src/state/projectGrouping.test.ts b/packages/client-runtime/src/state/projectGrouping.test.ts
+index 243229c6d3..244b44ff8a 100644
+--- a/packages/client-runtime/src/state/projectGrouping.test.ts
++++ b/packages/client-runtime/src/state/projectGrouping.test.ts
+@@ -573,3 +573,42 @@ describe("sortProjectsByGroupOrder", () => {
+     expect(sorted.map((entry) => entry.id)).toEqual(["pinned", "recent", "archived", "unlisted"]);
+   });
+ });
++
++describe("named project sections", () => {
++  it("groups unrelated projects sharing a section:<name> override under that section label", () => {
++    const alpha = makeProject("alpha", "/work/alpha", { repositoryIdentity: null });
++    const beta = makeProject("beta", "/work/beta", {
++      repositoryIdentity: {
++        canonicalKey: "github.com/acme/beta",
++        locator: { source: "git-remote", remoteName: "origin", remoteUrl: "https://github.com/acme/beta.git" },
++        displayName: "acme/beta",
++        provider: SourceControlProviderKind.make("github"),
++        owner: "acme",
++        name: "beta",
++        rootPath: "/work/beta",
++      },
++    });
++    const solo = makeProject("solo", "/work/solo", { repositoryIdentity: null });
++
++    const groups = buildProjectGroups({
++      projects: [alpha, beta, solo],
++      settings: settings("repository", {
++        [derivePhysicalProjectKey(alpha)]: "section:Sports",
++        [derivePhysicalProjectKey(beta)]: "section:Sports",
++        [derivePhysicalProjectKey(solo)]: "section:Solo Section",
++      }),
++    });
++
++    expect(groups).toHaveLength(2);
++    expect(groups[0]).toMatchObject({
++      key: "section:Sports",
++      label: "Sports",
++    });
++    expect(groups[0]!.members.map((member) => member.project.id)).toEqual([alpha.id, beta.id]);
++    expect(groups[1]).toMatchObject({
++      key: "section:Solo Section",
++      label: "Solo Section",
++    });
++    expect(groups[1]!.members.map((member) => member.project.id)).toEqual([solo.id]);
++  });
++});
+diff --git a/packages/client-runtime/src/state/projectGrouping.ts b/packages/client-runtime/src/state/projectGrouping.ts
+index 1b50e43936..11f39a094d 100644
+--- a/packages/client-runtime/src/state/projectGrouping.ts
++++ b/packages/client-runtime/src/state/projectGrouping.ts
+@@ -1,10 +1,14 @@
+ import { scopedProjectKey, scopeProjectRef } from "../environment/scoped.ts";
+ import {
++  formatSidebarProjectSectionOverride,
++  parseSidebarProjectSectionOverride,
+   repositoryGroupingDisplayNameOf,
+   repositoryGroupingKeyOf,
++  SIDEBAR_PROJECT_SECTION_PREFIX,
+   type EnvironmentId,
+   type ScopedProjectRef,
+   type SidebarProjectGroupingMode,
++  type SidebarProjectGroupingOverride,
+ } from "@t3tools/contracts";
+ import type { ClientSettings } from "@t3tools/contracts/settings";
+ 
+@@ -17,7 +21,7 @@ const SCRATCH_PROJECT_SCOPE_KEY = "\0no-project";
+ 
+ export interface ProjectGroupingSettings {
+   readonly sidebarProjectGroupingMode: SidebarProjectGroupingMode;
+-  readonly sidebarProjectGroupingOverrides: Record<string, SidebarProjectGroupingMode>;
++  readonly sidebarProjectGroupingOverrides: Record<string, SidebarProjectGroupingOverride>;
+ }
+ 
+ export type ProjectGroupingMode = SidebarProjectGroupingMode;
+@@ -112,7 +116,7 @@ export function getProjectOrderKey(
+ function resolveProjectGroupingMode(
+   project: Pick<EnvironmentProject, "environmentId" | "workspaceRoot">,
+   settings: ProjectGroupingSettings,
+-): SidebarProjectGroupingMode {
++): SidebarProjectGroupingOverride {
+   return (
+     settings.sidebarProjectGroupingOverrides?.[deriveProjectGroupingOverrideKey(project)] ??
+     settings.sidebarProjectGroupingMode
+@@ -126,8 +130,13 @@ function deriveRepositoryScopedKey(
+   const canonicalKey = project.repositoryIdentity
+     ? repositoryGroupingKeyOf(project.repositoryIdentity)
+     : null;
+-  // A NUL reserves the scratch key namespace outside valid repository identities.
+-  if (!canonicalKey || canonicalKey.includes("\0")) {
++  // A NUL reserves the scratch key namespace outside valid repository identities,
++  // and `section:` reserves custom named sidebar sections.
++  if (
++    !canonicalKey ||
++    canonicalKey.includes("\0") ||
++    canonicalKey.startsWith(SIDEBAR_PROJECT_SECTION_PREFIX)
++  ) {
+     return null;
+   }
+ 
+@@ -151,18 +160,22 @@ function deriveLogicalProjectKey(
+     "environmentId" | "id" | "workspaceRoot" | "repositoryIdentity" | "isScratch"
+   >,
+   options?: {
+-    readonly groupingMode?: SidebarProjectGroupingMode;
++    readonly groupingMode?: SidebarProjectGroupingOverride;
+     readonly groupScratchProjects?: boolean;
+   },
+ ): string {
+   if (options?.groupScratchProjects && project.isScratch) return SCRATCH_PROJECT_SCOPE_KEY;
+   const groupingMode = options?.groupingMode ?? "repository";
++  const sectionName = parseSidebarProjectSectionOverride(groupingMode);
++  if (sectionName !== null) {
++    return formatSidebarProjectSectionOverride(sectionName)!;
++  }
+   if (groupingMode === "separate") {
+     return derivePhysicalProjectKey(project);
+   }
+ 
+   return (
+-    deriveRepositoryScopedKey(project, groupingMode) ??
++    deriveRepositoryScopedKey(project, groupingMode as SidebarProjectGroupingMode) ??
+     derivePhysicalProjectKey(project) ??
+     scopedProjectKey(scopeProjectRef(project.environmentId, project.id))
+   );
+@@ -227,7 +240,9 @@ export function resolveScratchProjectScopeKey(
+     const mode = resolveProjectGroupingMode(project, settings);
+     return (
+       derivePhysicalProjectKey(project) === key ||
+-      (mode !== "separate" && deriveRepositoryScopedKey(project, mode) === key)
++      (mode !== "separate" &&
++        parseSidebarProjectSectionOverride(mode) === null &&
++        deriveRepositoryScopedKey(project, mode as SidebarProjectGroupingMode) === key)
+     );
+   })
+     ? SCRATCH_PROJECT_SCOPE_KEY
+@@ -422,18 +437,21 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
+             projects.filter((project) => project.environmentId === preferredEnvironmentId),
+           )
+         : undefined) ?? selectGroupDefaultProject(projects)!;
++    const sectionLabel = parseSidebarProjectSectionOverride(key);
+     return {
+       key,
+       label:
+-        input.groupScratchProjects && representative.isScratch
+-          ? resolve(msg("No project"))
+-          : members.length > 1
+-            ? deriveProjectGroupLabel({
+-                groupKey: key,
+-                representative,
+-                members: members.map((member) => member.project),
+-              })
+-            : representative.title,
++        sectionLabel !== null
++          ? sectionLabel
++          : input.groupScratchProjects && representative.isScratch
++            ? resolve(msg("No project"))
++            : members.length > 1
++              ? deriveProjectGroupLabel({
++                  groupKey: key,
++                  representative,
++                  members: members.map((member) => member.project),
++                })
++              : representative.title,
+       representative,
+       members,
+       memberProjectRefs: projectRefsByLogicalKey.get(key) ?? [],
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 630527f756..0f5f3d5b3e 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -87,6 +87,42 @@ export const SidebarProjectGroupingMode = Schema.Literals([
+ ]);
+ export type SidebarProjectGroupingMode = typeof SidebarProjectGroupingMode.Type;
+ const DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE: SidebarProjectGroupingMode = "repository";
++
++export const SIDEBAR_PROJECT_SECTION_PREFIX = "section:" as const;
++export type SidebarProjectSectionGrouping = `${typeof SIDEBAR_PROJECT_SECTION_PREFIX}${string}`;
++export const SidebarProjectSectionGrouping = Schema.TemplateLiteral([
++  SIDEBAR_PROJECT_SECTION_PREFIX,
++  Schema.String,
++]).check(
++  Schema.makeFilter(
++    (value) =>
++      value.slice(SIDEBAR_PROJECT_SECTION_PREFIX.length).trim().length > 0 &&
++      !value.includes("\0"),
++  ),
++);
++export const SidebarProjectGroupingOverride = Schema.Union([
++  SidebarProjectGroupingMode,
++  SidebarProjectSectionGrouping,
++]);
++export type SidebarProjectGroupingOverride = typeof SidebarProjectGroupingOverride.Type;
++
++export function formatSidebarProjectSectionOverride(
++  name: string,
++): SidebarProjectSectionGrouping | null {
++  const trimmed = name.trim();
++  if (trimmed.length === 0 || trimmed.includes("\0")) return null;
++  return `${SIDEBAR_PROJECT_SECTION_PREFIX}${trimmed}`;
++}
++
++export function parseSidebarProjectSectionOverride(
++  value: SidebarProjectGroupingOverride | string | null | undefined,
++): string | null {
++  if (typeof value !== "string" || !value.startsWith(SIDEBAR_PROJECT_SECTION_PREFIX)) {
++    return null;
++  }
++  const name = value.slice(SIDEBAR_PROJECT_SECTION_PREFIX.length).trim();
++  return name.length > 0 && !name.includes("\0") ? name : null;
++}
+ export const MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS = 1;
+ export const MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS = 90;
+ export const SidebarAutoSettleAfterDays = Schema.Number.check(
+@@ -568,7 +604,7 @@ export const ClientSettingsSchema = Schema.Struct({
+   ),
+   sidebarProjectGroupingOverrides: Schema.Record(
+     TrimmedNonEmptyString,
+-    SidebarProjectGroupingMode,
++    SidebarProjectGroupingOverride,
+   ).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+   sidebarProjectSortOrder: SidebarProjectSortOrder.pipe(
+     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PROJECT_SORT_ORDER)),
+@@ -2186,7 +2222,7 @@ export const ClientSettingsPatch = Schema.Struct({
+   sidebarWorkingShelfEnabled: Schema.optionalKey(Schema.Boolean),
+   sidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
+   sidebarProjectGroupingOverrides: Schema.optionalKey(
+-    Schema.Record(TrimmedNonEmptyString, SidebarProjectGroupingMode),
++    Schema.Record(TrimmedNonEmptyString, SidebarProjectGroupingOverride),
+   ),
+   sidebarProjectSortOrder: Schema.optionalKey(SidebarProjectSortOrder),
+   sidebarThreadSortOrder: Schema.optionalKey(SidebarThreadSortOrder),
+-- 
+2.43.0
+

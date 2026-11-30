@@ -1,0 +1,177 @@
+From d3566d7407da605013a4fa539054213e8f0a836a Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:19 +0000
+Subject: [PATCH 29/33] t3-ava: add hover more-actions button on quiet sidebar
+
+---
+ .../src/components/sidebar/SidebarChrome.tsx  | 59 ++-----------------
+ .../components/sidebar/SidebarThreadRow.tsx   | 31 ++++++++++
+ 2 files changed, 37 insertions(+), 53 deletions(-)
+
+diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
+index 12520bacae..34cb485e1c 100644
+--- a/apps/web/src/components/sidebar/SidebarChrome.tsx
++++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
+@@ -1,4 +1,4 @@
+-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
++import { ArrowLeftIcon, ArrowRightIcon, SettingsIcon } from "lucide-react";
+ import type { ReactNode } from "react";
+ import { T, useGT } from "gt-react";
+ import { memo } from "react";
+@@ -14,7 +14,6 @@ import {
+ } from "../../navigationHistory";
+ import { primaryServerKeybindingsAtom } from "../../state/server";
+ import { cn } from "../../lib/utils";
+-import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
+ import { T3Wordmark } from "../T3Wordmark";
+ import {
+   resolveEnvironmentIdentificationPillLabel,
+@@ -32,14 +31,10 @@ import {
+   SidebarTrigger,
+   useSidebar,
+ } from "../ui/sidebar";
+-import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
+-import { readIssueListPreferences } from "../issue/issueListPreferences";
+-import { IssueGlyph } from "../issue/issuePresentation";
+ import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
+ import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
+ import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
+ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
+-import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+ import { observeResize } from "~/lib/observeResize";
+ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+ 
+@@ -232,36 +227,15 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+   const isOnUtilityPage = useLocation({
+     select: (location) => isSidebarUtilityPage(location.pathname),
+   });
+-  const pullRequestsSupported = usePullRequestsSupported();
+-  const issuesSupported = useIssuesSupported();
+   const closeMobileSidebar = () => {
+     if (isMobile) {
+       setOpenMobile(false);
+     }
+   };
+-  const handlePullRequestsClick = () => {
+-    closeMobileSidebar();
+-    void navigate({
+-      to: "/pull-requests",
+-      search: readPullRequestListPreferences(),
+-    });
+-  };
+-  const handleIssuesClick = () => {
+-    closeMobileSidebar();
+-    void navigate({ to: "/issues", search: readIssueListPreferences() });
+-  };
+   const handleSettingsClick = () => {
+     closeMobileSidebar();
+     void navigate({ to: "/settings" });
+   };
+-
+-  const handleUsageClick = () => {
+-    if (isMobile) {
+-      setOpenMobile(false);
+-    }
+-    void navigate({ to: "/usage" });
+-  };
+-
+   const handleBackClick = () => {
+     closeMobileSidebar();
+     void navigateToMainApp();
+@@ -279,32 +253,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+           </SidebarMenuButton>
+         </SidebarMenuItem>
+       ) : (
+-        <>
+-          <SidebarUtilityItem
+-            icon={<SettingsIcon />}
+-            label={gt("Settings")}
+-            onClick={handleSettingsClick}
+-          />
+-          {pullRequestsSupported ? (
+-            <SidebarUtilityItem
+-              icon={<PullRequestGlyph.pullRequest />}
+-              label={gt("Pull requests")}
+-              onClick={handlePullRequestsClick}
+-            />
+-          ) : null}
+-          {issuesSupported ? (
+-            <SidebarUtilityItem
+-              icon={<IssueGlyph.issue />}
+-              label={gt("Issues", { $context: "sidebar link to the list of issues" })}
+-              onClick={handleIssuesClick}
+-            />
+-          ) : null}
+-          <SidebarUtilityItem
+-            icon={<ChartNoAxesColumnIcon />}
+-            label={gt("Usage")}
+-            onClick={handleUsageClick}
+-          />
+-        </>
++        <SidebarUtilityItem
++          icon={<SettingsIcon />}
++          label={gt("Settings")}
++          onClick={handleSettingsClick}
++        />
+       )}
+       <SidebarThreadUndoNotice />
+       <SidebarUpdatePill />
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index fd38a62d52..3c7879d4cd 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -51,6 +51,7 @@ import {
+   FolderGit2Icon,
+   GitBranchIcon,
+   MessageCircleQuestionIcon,
++  MoreHorizontalIcon,
+   PinIcon,
+   PinOffIcon,
+   ShieldQuestionIcon,
+@@ -961,6 +962,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+     event.preventDefault();
+     onContextMenu(threadRef, { x: event.clientX, y: event.clientY }, contextMenuSourceOf(event));
+   };
++  const handleMoreMenuClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
++    event.preventDefault();
++    event.stopPropagation();
++    const rect = event.currentTarget.getBoundingClientRect();
++    onContextMenu(threadRef, { x: rect.left, y: rect.bottom + 2 }, "mouse");
++  };
+   const handleKeyDown = (event: ReactKeyboardEvent) => {
+     if (event.target !== event.currentTarget) return;
+     if (
+@@ -1587,6 +1594,30 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                   >
+                     <Undo2Icon className="mb-px size-3.5" />
+                   </SharedTooltipTrigger>
++                ) : inFolder && props.quietRows ? (
++                  <SharedTooltipTrigger
++                    side="right"
++                    render={
++                      <button
++                        type="button"
++                        aria-label={gt("More actions")}
++                        onClick={handleMoreMenuClick}
++                        onPointerDown={(event) => event.stopPropagation()}
++                        className={cn(
++                          "pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
++                          props.isActive && !quietFolderDot && "pointer-events-auto opacity-75",
++                          isWoke && "group-any-hover/sidebar-row:static",
++                        )}
++                      />
++                    }
++                    label={
++                      <>
++                        <T>More actions</T>
++                      </>
++                    }
++                  >
++                    <MoreHorizontalIcon className="size-3.5" />
++                  </SharedTooltipTrigger>
+                 ) : (
+                   <SharedTooltipTrigger
+                     side="right"
+-- 
+2.43.0
+

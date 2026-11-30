@@ -1,0 +1,768 @@
+From d0f84f5d4a4b55a59dce6b08c26f26ab7c88f69a Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:14 +0000
+Subject: [PATCH 08/33] t3-ava: expandable context breakdown in thread details
+
+---
+ apps/web/src/components/ChatView.tsx          |   4 +
+ .../ThreadDetailsContext.browser.test.tsx     |  59 ++++
+ .../chat/ThreadDetailsContext.logic.test.ts   | 121 +++++++++
+ .../chat/ThreadDetailsContext.logic.ts        | 174 ++++++++++++
+ .../components/chat/ThreadDetailsPanel.tsx    |   8 +-
+ .../components/chat/ThreadDetailsUsage.tsx    | 254 ++++++++++++++++--
+ 6 files changed, 601 insertions(+), 19 deletions(-)
+ create mode 100644 apps/web/src/components/chat/ThreadDetailsContext.browser.test.tsx
+ create mode 100644 apps/web/src/components/chat/ThreadDetailsContext.logic.test.ts
+ create mode 100644 apps/web/src/components/chat/ThreadDetailsContext.logic.ts
+
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 204b73651e..127f829906 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -4218,6 +4218,10 @@ export default function ChatView(props: ChatViewProps) {
+                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
+                     contextWindow: activeContextWindow,
+                   }}
++                  onCompactContext={
++                    compactThreadUnavailable ? undefined : onComposerCompactContextStable
++                  }
++                  compactDisabled={compactDisabled}
+                 />
+ 
+                 <PullRequestThreadDialogHost
+diff --git a/apps/web/src/components/chat/ThreadDetailsContext.browser.test.tsx b/apps/web/src/components/chat/ThreadDetailsContext.browser.test.tsx
+new file mode 100644
+index 0000000000..a443418be8
+--- /dev/null
++++ b/apps/web/src/components/chat/ThreadDetailsContext.browser.test.tsx
+@@ -0,0 +1,59 @@
++import "~/index.css";
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
++import { expect, it, vi } from "vite-plus/test";
++
++import { render } from "../../../test/render";
++import { ThreadDetailsContext } from "./ThreadDetailsUsage";
++
++function makeUsage(overrides: Partial<ContextWindowSnapshot> = {}): ContextWindowSnapshot {
++  return {
++    usedTokens: 60_000,
++    totalProcessedTokens: 120_000,
++    maxTokens: 200_000,
++    remainingTokens: 140_000,
++    usedPercentage: 30,
++    remainingPercentage: 70,
++    inputTokens: 54_000,
++    cachedInputTokens: 42_000,
++    outputTokens: 6_000,
++    reasoningOutputTokens: 1_500,
++    lastUsedTokens: null,
++    lastInputTokens: null,
++    lastCachedInputTokens: null,
++    lastOutputTokens: null,
++    lastReasoningOutputTokens: null,
++    toolUses: 9,
++    durationMs: null,
++    compactsAutomatically: true,
++    autoCompactThreshold: 160_000,
++    cost: { amount: 0.18, currency: "USD" },
++    updatedAt: "2026-11-27T12:00:00.000Z",
++    ...overrides,
++  };
++}
++
++it("expands the context breakdown on click and triggers compact action", async () => {
++  const onCompactContext = vi.fn();
++  await using screen = await render(
++    <div className="w-72">
++      <ThreadDetailsContext usage={makeUsage()} onCompactContext={onCompactContext} />
++    </div>,
++  );
++
++  const toggle = screen.container.querySelector("[data-context-breakdown-toggle]");
++  expect(toggle).not.toBeNull();
++  expect(screen.container.querySelector("[data-context-breakdown]")).toBeNull();
++
++  (toggle as HTMLButtonElement).click();
++
++  await expect.element(screen.getByText("Cached input")).toBeVisible();
++  await expect.element(screen.getByText("Fresh input")).toBeVisible();
++  await expect.element(screen.getByText("Output")).toBeVisible();
++  await expect.element(screen.getByText("Free space")).toBeVisible();
++  await expect.element(screen.getByText("Auto-compact")).toBeVisible();
++  await expect.element(screen.getByText("Tool calls")).toBeVisible();
++  await expect.element(screen.getByText("Session cost")).toBeVisible();
++
++  await screen.getByRole("button", { name: "Compact context" }).click();
++  expect(onCompactContext).toHaveBeenCalledTimes(1);
++});
+diff --git a/apps/web/src/components/chat/ThreadDetailsContext.logic.test.ts b/apps/web/src/components/chat/ThreadDetailsContext.logic.test.ts
+new file mode 100644
+index 0000000000..43e95235eb
+--- /dev/null
++++ b/apps/web/src/components/chat/ThreadDetailsContext.logic.test.ts
+@@ -0,0 +1,121 @@
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
++import { describe, expect, it } from "vite-plus/test";
++
++import { deriveContextBreakdown, formatContextCost } from "./ThreadDetailsContext.logic";
++
++function makeSnapshot(overrides: Partial<ContextWindowSnapshot> = {}): ContextWindowSnapshot {
++  return {
++    usedTokens: 50_000,
++    totalProcessedTokens: null,
++    maxTokens: 200_000,
++    remainingTokens: 150_000,
++    usedPercentage: 25,
++    remainingPercentage: 75,
++    inputTokens: null,
++    cachedInputTokens: null,
++    outputTokens: null,
++    reasoningOutputTokens: null,
++    lastUsedTokens: null,
++    lastInputTokens: null,
++    lastCachedInputTokens: null,
++    lastOutputTokens: null,
++    lastReasoningOutputTokens: null,
++    toolUses: null,
++    durationMs: null,
++    compactsAutomatically: true,
++    autoCompactThreshold: 160_000,
++    cost: null,
++    updatedAt: "2026-11-27T00:00:00.000Z",
++    ...overrides,
++  };
++}
++
++describe("deriveContextBreakdown", () => {
++  it("computes cached, fresh input, output, free space, and proportional segments", () => {
++    const breakdown = deriveContextBreakdown(
++      makeSnapshot({
++        usedTokens: 50_000,
++        maxTokens: 200_000,
++        usedPercentage: 25,
++        inputTokens: 45_000,
++        cachedInputTokens: 36_000,
++        outputTokens: 5_000,
++        reasoningOutputTokens: 1_500,
++        toolUses: 7,
++        cost: { amount: 0.12, currency: "USD" },
++      }),
++    );
++
++    expect(breakdown.cachedInputTokens).toBe(36_000);
++    expect(breakdown.freshInputTokens).toBe(9_000);
++    expect(breakdown.outputTokens).toBe(5_000);
++    expect(breakdown.reasoningOutputTokens).toBe(1_500);
++    expect(breakdown.cacheHitPercent).toBe(80);
++    expect(breakdown.freeTokens).toBe(150_000);
++    expect(breakdown.tokensUntilAutoCompact).toBe(110_000);
++    expect(breakdown.breakdownIsCumulative).toBe(false);
++    expect(breakdown.segments.map((segment) => segment.kind)).toEqual([
++      "cached",
++      "input",
++      "output",
++    ]);
++    const totalWidth = breakdown.segments.reduce((sum, segment) => sum + segment.widthPercent, 0);
++    expect(totalWidth).toBeCloseTo(25, 5);
++    expect(breakdown.toolUses).toBe(7);
++    expect(breakdown.cost).toEqual({ amount: 0.12, currency: "USD" });
++  });
++
++  it("prefers last* per-turn fields over cumulative session totals", () => {
++    const breakdown = deriveContextBreakdown(
++      makeSnapshot({
++        usedTokens: 40_000,
++        maxTokens: 200_000,
++        usedPercentage: 20,
++        inputTokens: 300_000,
++        cachedInputTokens: 250_000,
++        outputTokens: 25_000,
++        lastInputTokens: 38_000,
++        lastCachedInputTokens: 30_000,
++        lastOutputTokens: 2_000,
++      }),
++    );
++
++    expect(breakdown.breakdownIsCumulative).toBe(false);
++    expect(breakdown.cachedInputTokens).toBe(30_000);
++    expect(breakdown.freshInputTokens).toBe(8_000);
++    expect(breakdown.outputTokens).toBe(2_000);
++    expect(breakdown.segments).toHaveLength(3);
++  });
++
++  it("marks cumulative totals without last* fields and skips proportional segments", () => {
++    const breakdown = deriveContextBreakdown(
++      makeSnapshot({
++        usedTokens: 40_000,
++        maxTokens: 200_000,
++        usedPercentage: 20,
++        inputTokens: 250_000,
++        cachedInputTokens: 200_000,
++        outputTokens: 20_000,
++      }),
++    );
++
++    expect(breakdown.breakdownIsCumulative).toBe(true);
++    expect(breakdown.segments).toEqual([]);
++  });
++
++  it("handles snapshots with only usedTokens and maxTokens cleanly", () => {
++    const breakdown = deriveContextBreakdown(makeSnapshot());
++    expect(breakdown.cachedInputTokens).toBeNull();
++    expect(breakdown.freshInputTokens).toBeNull();
++    expect(breakdown.outputTokens).toBeNull();
++    expect(breakdown.segments).toEqual([]);
++    expect(breakdown.freeTokens).toBe(150_000);
++  });
++});
++
++describe("formatContextCost", () => {
++  it("formats regular USD amounts with 2 decimals and tiny amounts with 4 decimals", () => {
++    expect(formatContextCost({ amount: 0.14, currency: "USD" }, "en-US")).toBe("$0.14");
++    expect(formatContextCost({ amount: 0.0042, currency: "USD" }, "en-US")).toBe("$0.0042");
++  });
++});
+diff --git a/apps/web/src/components/chat/ThreadDetailsContext.logic.ts b/apps/web/src/components/chat/ThreadDetailsContext.logic.ts
+new file mode 100644
+index 0000000000..2def9a8e67
+--- /dev/null
++++ b/apps/web/src/components/chat/ThreadDetailsContext.logic.ts
+@@ -0,0 +1,174 @@
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
++
++export interface ContextWindowSegment {
++  readonly kind: "cached" | "input" | "output";
++  readonly tokens: number;
++  /** Percentage of `maxTokens` (0–100) for rendering inside the full-window bar. */
++  readonly widthPercent: number;
++}
++
++export interface ContextBreakdown {
++  readonly usedTokens: number;
++  readonly maxTokens: number | null;
++  readonly usedPercent: number | null;
++  readonly freeTokens: number | null;
++  readonly autoCompactThreshold: number | null;
++  readonly autoCompactTickPercent: number | null;
++  readonly tokensUntilAutoCompact: number | null;
++  /** Current-window token split when coherent with `usedTokens`. */
++  readonly cachedInputTokens: number | null;
++  readonly freshInputTokens: number | null;
++  readonly outputTokens: number | null;
++  readonly reasoningOutputTokens: number | null;
++  readonly cacheHitPercent: number | null;
++  /** True when input/output figures appear cumulative across turns rather than current-window. */
++  readonly breakdownIsCumulative: boolean;
++  readonly segments: ReadonlyArray<ContextWindowSegment>;
++  readonly totalProcessedTokens: number | null;
++  readonly toolUses: number | null;
++  readonly cost: { readonly amount: number; readonly currency: string } | null;
++}
++
++function nonNegativeOrNull(value: number | null | undefined): number | null {
++  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
++}
++
++/**
++ * Derive an honest breakdown of the provider-reported context snapshot.
++ *
++ * Prefers `last*` per-turn counters when present so multi-turn cumulative totals aren't
++ * misrepresented as the current prompt window. When only cumulative totals exist and exceed
++ * `usedTokens`, marks `breakdownIsCumulative: true` and skips proportional bar segments.
++ */
++export function deriveContextBreakdown(usage: ContextWindowSnapshot): ContextBreakdown {
++  const usedTokens = Math.max(0, usage.usedTokens);
++  const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
++  const usedPercent =
++    maxTokens !== null && usage.usedPercentage !== null
++      ? Math.max(0, Math.min(100, usage.usedPercentage))
++      : maxTokens !== null
++        ? Math.max(0, Math.min(100, (usedTokens / maxTokens) * 100))
++        : null;
++  const freeTokens = maxTokens !== null ? Math.max(0, Math.round(maxTokens - usedTokens)) : null;
++
++  const autoCompactThreshold =
++    usage.autoCompactThreshold != null && usage.autoCompactThreshold > 0
++      ? usage.autoCompactThreshold
++      : null;
++  const autoCompactTickPercent =
++    maxTokens !== null && autoCompactThreshold !== null && autoCompactThreshold < maxTokens
++      ? (autoCompactThreshold / maxTokens) * 100
++      : null;
++  const tokensUntilAutoCompact =
++    autoCompactThreshold !== null
++      ? Math.max(0, Math.round(autoCompactThreshold - usedTokens))
++      : null;
++
++  const hasLastSplit =
++    nonNegativeOrNull(usage.lastInputTokens) !== null ||
++    nonNegativeOrNull(usage.lastCachedInputTokens) !== null ||
++    nonNegativeOrNull(usage.lastOutputTokens) !== null;
++
++  const rawInput = nonNegativeOrNull(hasLastSplit ? usage.lastInputTokens : usage.inputTokens);
++  const rawCached = nonNegativeOrNull(
++    hasLastSplit ? usage.lastCachedInputTokens : usage.cachedInputTokens,
++  );
++  const rawOutput = nonNegativeOrNull(hasLastSplit ? usage.lastOutputTokens : usage.outputTokens);
++  const rawReasoning = nonNegativeOrNull(
++    hasLastSplit ? usage.lastReasoningOutputTokens : usage.reasoningOutputTokens,
++  );
++
++  // Contracts specify `inputTokens` includes cached input tokens when both are reported.
++  const cachedInputTokens =
++    rawCached !== null && rawInput !== null ? Math.min(rawInput, rawCached) : rawCached;
++  const freshInputTokens =
++    rawInput !== null ? Math.max(0, rawInput - (cachedInputTokens ?? 0)) : null;
++  const outputTokens = rawOutput;
++  const reasoningOutputTokens =
++    rawReasoning !== null && outputTokens !== null
++      ? Math.min(outputTokens, rawReasoning)
++      : rawReasoning;
++
++  const cacheHitPercent =
++    rawInput !== null && rawInput > 0 && cachedInputTokens !== null
++      ? Math.round((cachedInputTokens / rawInput) * 100)
++      : null;
++
++  const partSum = (cachedInputTokens ?? 0) + (freshInputTokens ?? 0) + (outputTokens ?? 0);
++  const hasAnySplit =
++    cachedInputTokens !== null || freshInputTokens !== null || outputTokens !== null;
++  const breakdownIsCumulative =
++    !hasLastSplit &&
++    hasAnySplit &&
++    usedTokens > 0 &&
++    partSum > Math.max(usedTokens * 1.15, usedTokens + 1_000);
++
++  const segments: ContextWindowSegment[] = [];
++  if (
++    !breakdownIsCumulative &&
++    hasAnySplit &&
++    partSum > 0 &&
++    usedPercent !== null &&
++    usedPercent > 0
++  ) {
++    const scale = usedPercent / partSum;
++    if (cachedInputTokens !== null && cachedInputTokens > 0) {
++      segments.push({
++        kind: "cached",
++        tokens: cachedInputTokens,
++        widthPercent: cachedInputTokens * scale,
++      });
++    }
++    if (freshInputTokens !== null && freshInputTokens > 0) {
++      segments.push({
++        kind: "input",
++        tokens: freshInputTokens,
++        widthPercent: freshInputTokens * scale,
++      });
++    }
++    if (outputTokens !== null && outputTokens > 0) {
++      segments.push({
++        kind: "output",
++        tokens: outputTokens,
++        widthPercent: outputTokens * scale,
++      });
++    }
++  }
++
++  return {
++    usedTokens,
++    maxTokens,
++    usedPercent,
++    freeTokens,
++    autoCompactThreshold,
++    autoCompactTickPercent,
++    tokensUntilAutoCompact,
++    cachedInputTokens,
++    freshInputTokens,
++    outputTokens,
++    reasoningOutputTokens,
++    cacheHitPercent,
++    breakdownIsCumulative,
++    segments,
++    totalProcessedTokens: nonNegativeOrNull(usage.totalProcessedTokens),
++    toolUses: nonNegativeOrNull(usage.toolUses),
++    cost: usage.cost ?? null,
++  };
++}
++
++export function formatContextCost(
++  cost: { readonly amount: number; readonly currency: string },
++  locale: string,
++): string {
++  const digits = cost.amount > 0 && cost.amount < 0.01 ? 4 : 2;
++  try {
++    return new Intl.NumberFormat(locale, {
++      style: "currency",
++      currency: cost.currency,
++      minimumFractionDigits: digits,
++      maximumFractionDigits: digits,
++    }).format(cost.amount);
++  } catch {
++    return `${cost.amount.toFixed(digits)} ${cost.currency}`;
++  }
++}
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+index 32de434760..d997f595b3 100644
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+@@ -95,6 +95,8 @@ interface ThreadDetailsPanelProps extends Pick<
+   ) => Promise<ProjectScriptActionResult>;
+   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
+   usage: ThreadDetailsUsageInput;
++  onCompactContext?: (() => void) | undefined;
++  compactDisabled?: boolean | undefined;
+ }
+ 
+ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+@@ -330,7 +332,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+               {visible.usage ? <ThreadDetailsUsage {...props.usage} /> : null}
+ 
+               {visible.context && props.usage.contextWindow ? (
+-                <ThreadDetailsContext usage={props.usage.contextWindow} />
++                <ThreadDetailsContext
++                  usage={props.usage.contextWindow}
++                  onCompactContext={props.onCompactContext}
++                  compactDisabled={props.compactDisabled}
++                />
+               ) : null}
+ 
+               {/* Shown only when no section above has content, so an emptied card can be refilled. */}
+diff --git a/apps/web/src/components/chat/ThreadDetailsUsage.tsx b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
+index 3eac602eb5..be7194332c 100644
+--- a/apps/web/src/components/chat/ThreadDetailsUsage.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
+@@ -15,7 +15,8 @@ import {
+ import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+ import { Link } from "@tanstack/react-router";
+ import { msg, useGT, useLocale, useMessages } from "gt-react";
+-import type { ReactNode } from "react";
++import { ChevronDownIcon, ChevronRightIcon, Minimize2Icon } from "lucide-react";
++import { useState, type ReactNode } from "react";
+ 
+ import { usePrimarySettings } from "../../hooks/useSettings";
+ import { useNowMinute } from "../../hooks/useNowMinute";
+@@ -23,8 +24,10 @@ import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/contex
+ import { formatContextWindowTokens } from "../../lib/contextWindow";
+ import { cn } from "../../lib/utils";
+ import { formatUpcomingTimestamp } from "../../timestampFormat";
++import { Button } from "../ui/button";
+ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+ import { formatContextWindowCompactionMessage } from "./compaction.logic";
++import { deriveContextBreakdown, formatContextCost } from "./ThreadDetailsContext.logic";
+ import { ThreadDetailsSection } from "./ThreadDetailsSection";
+ import {
+   nextPoolReset,
+@@ -115,22 +118,36 @@ function InstanceRows({
+   return limits.windows.map((window) => <LimitRow key={window.id} window={window} now={now} />);
+ }
+ 
+-/** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
+-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+-  const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
+-  const used =
+-    maxTokens !== null && usage.usedPercentage !== null
+-      ? Math.round(Math.max(0, Math.min(100, usage.usedPercentage)))
+-      : null;
+-  const threshold = usage.autoCompactThreshold ?? null;
+-  const tick =
+-    maxTokens !== null && threshold !== null && threshold > 0 && threshold < maxTokens
+-      ? (threshold / maxTokens) * 100
+-      : null;
++/** The thread's context window. The bar fills as context is used; clicking expands a breakdown. */
++export function ThreadDetailsContext({
++  usage,
++  onCompactContext,
++  compactDisabled = false,
++}: {
++  readonly usage: ContextWindowSnapshot;
++  readonly onCompactContext?: (() => void) | undefined;
++  readonly compactDisabled?: boolean | undefined;
++}) {
++  const [expanded, setExpanded] = useState(false);
++  const breakdown = deriveContextBreakdown(usage);
++  const maxTokens = breakdown.maxTokens;
++  const used = breakdown.usedPercent !== null ? Math.round(breakdown.usedPercent) : null;
++  const threshold = breakdown.autoCompactThreshold;
++  const tick = breakdown.autoCompactTickPercent;
+   const gt = useGT();
+   const m = useMessages();
+   const locale = useLocale();
+   const usedTokens = formatContextWindowTokens(usage.usedTokens);
++  const hasSplitRows =
++    breakdown.cachedInputTokens !== null ||
++    breakdown.freshInputTokens !== null ||
++    breakdown.outputTokens !== null;
++  const hasSessionStats =
++    breakdown.toolUses !== null ||
++    (breakdown.totalProcessedTokens !== null &&
++      breakdown.totalProcessedTokens !== breakdown.usedTokens) ||
++    breakdown.cost !== null;
++
+   return (
+     <ThreadDetailsSection
+       headingId="thread-details-context-heading"
+@@ -144,6 +161,8 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+           tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
+           tick={tick}
+           muted
++          expanded={expanded}
++          onToggle={() => setExpanded((current) => !current)}
+           value={
+             maxTokens !== null
+               ? `${usedTokens} / ${formatContextWindowTokens(maxTokens)}`
+@@ -174,14 +193,189 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+                   {formatContextWindowCompactionMessage(threshold, m)}
+                 </span>
+               ) : null}
++              <span className="text-muted-foreground">
++                {expanded ? gt("Click to hide breakdown") : gt("Click for breakdown")}
++              </span>
+             </>
+           }
+         />
+       </div>
++
++      {expanded ? (
++        <div
++          data-context-breakdown="true"
++          className="mx-1.5 mt-1 mb-0.5 flex flex-col gap-1.5 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-2 text-2xs leading-4"
++        >
++          {maxTokens !== null ? (
++            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-muted-foreground/20">
++              {breakdown.segments.length > 0 ? (
++                <div className="flex h-full w-full">
++                  {breakdown.segments.map((segment) => (
++                    <span
++                      key={segment.kind}
++                      data-context-segment={segment.kind}
++                      className={cn(
++                        "h-full first:rounded-s-full last:rounded-e-full",
++                        segment.kind === "cached"
++                          ? "bg-info/80"
++                          : segment.kind === "input"
++                            ? "bg-foreground/75"
++                            : "bg-success/80",
++                      )}
++                      style={{ width: `${segment.widthPercent}%` }}
++                    />
++                  ))}
++                </div>
++              ) : used !== null && used > 0 ? (
++                <span
++                  className={cn(
++                    "block h-full rounded-full",
++                    used >= 90 ? "bg-error" : used >= 80 ? "bg-warning" : "bg-foreground/75",
++                  )}
++                  style={{ width: `max(${used}%, 6px)` }}
++                />
++              ) : null}
++              {tick !== null ? (
++                <span
++                  aria-hidden
++                  className="absolute inset-y-0 w-px -translate-x-1/2 bg-foreground/85"
++                  style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
++                />
++              ) : null}
++            </div>
++          ) : null}
++
++          <div className="flex flex-col gap-1 tabular-nums">
++            {hasSplitRows && breakdown.breakdownIsCumulative ? (
++              <div className="text-3xs text-muted-foreground/80">
++                {gt("Cumulative session tokens")}
++              </div>
++            ) : null}
++
++            {breakdown.cachedInputTokens !== null ? (
++              <ContextBreakdownRow
++                dotClassName="bg-info/80"
++                label={gt("Cached input")}
++                value={
++                  breakdown.cacheHitPercent !== null
++                    ? `${formatContextWindowTokens(breakdown.cachedInputTokens)} (${breakdown.cacheHitPercent}%)`
++                    : formatContextWindowTokens(breakdown.cachedInputTokens)
++                }
++              />
++            ) : null}
++
++            {breakdown.freshInputTokens !== null ? (
++              <ContextBreakdownRow
++                dotClassName="bg-foreground/75"
++                label={gt("Fresh input")}
++                value={formatContextWindowTokens(breakdown.freshInputTokens)}
++              />
++            ) : null}
++
++            {breakdown.outputTokens !== null ? (
++              <ContextBreakdownRow
++                dotClassName="bg-success/80"
++                label={gt("Output")}
++                value={
++                  breakdown.reasoningOutputTokens !== null && breakdown.reasoningOutputTokens > 0
++                    ? gt("{output} ({reasoning} reasoning)", {
++                        output: formatContextWindowTokens(breakdown.outputTokens),
++                        reasoning: formatContextWindowTokens(breakdown.reasoningOutputTokens),
++                      })
++                    : formatContextWindowTokens(breakdown.outputTokens)
++                }
++              />
++            ) : null}
++
++            {breakdown.freeTokens !== null && maxTokens !== null ? (
++              <ContextBreakdownRow
++                label={gt("Free space")}
++                value={gt("{tokens} ({percent}%)", {
++                  tokens: formatContextWindowTokens(breakdown.freeTokens),
++                  percent: Math.max(0, 100 - (used ?? 0)),
++                })}
++              />
++            ) : null}
++
++            {threshold !== null ? (
++              <ContextBreakdownRow
++                label={gt("Auto-compact")}
++                value={
++                  breakdown.tokensUntilAutoCompact !== null && breakdown.tokensUntilAutoCompact > 0
++                    ? gt("{threshold} · {left} left", {
++                        threshold: formatContextWindowTokens(threshold),
++                        left: formatContextWindowTokens(breakdown.tokensUntilAutoCompact),
++                      })
++                    : formatContextWindowTokens(threshold)
++                }
++              />
++            ) : null}
++
++            {hasSessionStats ? (
++              <div className="mt-0.5 flex flex-col gap-1 border-t border-border/50 pt-1">
++                {breakdown.toolUses !== null ? (
++                  <ContextBreakdownRow
++                    label={gt("Tool calls")}
++                    value={breakdown.toolUses.toLocaleString(locale)}
++                  />
++                ) : null}
++                {breakdown.totalProcessedTokens !== null &&
++                breakdown.totalProcessedTokens !== breakdown.usedTokens ? (
++                  <ContextBreakdownRow
++                    label={gt("Total processed")}
++                    value={formatContextWindowTokens(breakdown.totalProcessedTokens)}
++                  />
++                ) : null}
++                {breakdown.cost !== null ? (
++                  <ContextBreakdownRow
++                    label={gt("Session cost")}
++                    value={formatContextCost(breakdown.cost, locale)}
++                  />
++                ) : null}
++              </div>
++            ) : null}
++          </div>
++
++          {onCompactContext ? (
++            <Button
++              size="xs"
++              variant="outline"
++              disabled={compactDisabled}
++              onClick={onCompactContext}
++              className="mt-0.5 w-full justify-center"
++            >
++              <Minimize2Icon className="size-3" />
++              {gt("Compact context")}
++            </Button>
++          ) : null}
++        </div>
++      ) : null}
+     </ThreadDetailsSection>
+   );
+ }
+ 
++function ContextBreakdownRow({
++  dotClassName,
++  label,
++  value,
++}: {
++  readonly dotClassName?: string;
++  readonly label: string;
++  readonly value: string;
++}) {
++  return (
++    <div className="flex items-center justify-between gap-2">
++      <span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
++        {dotClassName ? (
++          <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", dotClassName)} />
++        ) : null}
++        <span className="truncate">{label}</span>
++      </span>
++      <span className="shrink-0 font-medium text-foreground/85">{value}</span>
++    </div>
++  );
++}
++
+ function LimitRow({
+   window,
+   now,
+@@ -303,6 +497,8 @@ function UsageRow({
+   tooltip,
+   muted = false,
+   opensUsage = false,
++  expanded,
++  onToggle,
+ }: {
+   readonly label: string;
+   /** Bar fill from 0 to 100. Null hides the bar. */
+@@ -315,13 +511,16 @@ function UsageRow({
+   readonly tooltip: ReactNode;
+   readonly muted?: boolean;
+   readonly opensUsage?: boolean;
++  readonly expanded?: boolean;
++  readonly onToggle?: () => void;
+ }) {
+   const gt = useGT();
++  const interactive = opensUsage || onToggle !== undefined;
+   const rowProps = {
+     "aria-label": gt("{label}: {value}", { label, value: ariaValue }),
+     className: cn(
+-      "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
+-      opensUsage
++      "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 text-start outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
++      interactive
+         ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
+         : "cursor-default",
+     ),
+@@ -330,11 +529,30 @@ function UsageRow({
+     <Tooltip>
+       <TooltipTrigger
+         render={
+-          opensUsage ? <Link to="/usage" {...rowProps} /> : <div tabIndex={0} {...rowProps} />
++          opensUsage ? (
++            <Link to="/usage" {...rowProps} />
++          ) : onToggle !== undefined ? (
++            <button
++              type="button"
++              aria-expanded={expanded}
++              data-context-breakdown-toggle="true"
++              onClick={onToggle}
++              {...rowProps}
++            />
++          ) : (
++            <div tabIndex={0} {...rowProps} />
++          )
+         }
+       >
+-        <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
+-          {label}
++        <span className="flex max-w-28 items-center gap-1 truncate text-muted-foreground group-hover:text-foreground">
++          {onToggle !== undefined ? (
++            expanded ? (
++              <ChevronDownIcon className="size-3 shrink-0" aria-hidden />
++            ) : (
++              <ChevronRightIcon className="size-3 shrink-0" aria-hidden />
++            )
++          ) : null}
++          <span className="truncate">{label}</span>
+         </span>
+         {fill !== null ? (
+           <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
+-- 
+2.43.0
+

@@ -1,0 +1,57 @@
+From 29b11385afc7217f4e5bd8ef7d4724a966fe07f4 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:16 +0000
+Subject: [PATCH 17/33] t3-ava: disable sidebar hover card in quiet mode and
+
+---
+ apps/web/src/components/sidebar/SidebarThreadRow.tsx | 4 ++--
+ packages/contracts/src/settings.ts                   | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 8782a768fb..dee75062a4 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -1381,7 +1381,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+       >
+         <ThreadHoverCardTrigger
+           card={detailsTooltip}
+-          disabled={isRenaming || sortable?.isDragging}
++          disabled={isRenaming || sortable?.isDragging || Boolean(props.quietRows)}
+           render={
+             <div
+               ref={rowRef}
+@@ -1607,7 +1607,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+     >
+       <ThreadHoverCardTrigger
+         card={detailsTooltip}
+-        disabled={isRenaming || snoozeMenuOpen || sortable?.isDragging}
++        disabled={isRenaming || snoozeMenuOpen || sortable?.isDragging || Boolean(props.quietRows)}
+         render={
+           <div
+             ref={rowRef}
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index eba50e0a50..368f6b2a8a 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -74,7 +74,7 @@ const DEFAULT_DIFF_LAYOUT: DiffLayout = "stacked";
+ 
+ export const SidebarProjectSortOrder = Schema.Literals(["updated_at", "created_at", "manual"]);
+ export type SidebarProjectSortOrder = typeof SidebarProjectSortOrder.Type;
+-export const DEFAULT_SIDEBAR_PROJECT_SORT_ORDER: SidebarProjectSortOrder = "updated_at";
++export const DEFAULT_SIDEBAR_PROJECT_SORT_ORDER: SidebarProjectSortOrder = "manual";
+ 
+ export const SidebarThreadSortOrder = Schema.Literals(["updated_at", "created_at"]);
+ export type SidebarThreadSortOrder = typeof SidebarThreadSortOrder.Type;
+@@ -581,7 +581,7 @@ export const ClientSettingsSchema = Schema.Struct({
+   ),
+   proactivePanelsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+   showSkillsInSlashMenu: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+-  boringSidebarEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
++  boringSidebarEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+   boringSidebarMultilineRows: Schema.Boolean.pipe(
+     Schema.withDecodingDefault(Effect.succeed(false)),
+   ),
+-- 
+2.43.0
+

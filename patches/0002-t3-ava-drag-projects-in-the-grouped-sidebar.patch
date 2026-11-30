@@ -1,0 +1,163 @@
+From 181919e79d3c5ba92787709d7b3c581ee177b02b Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:12 +0000
+Subject: [PATCH 02/33] t3-ava: drag projects in the grouped sidebar
+
+---
+ apps/web/src/components/Sidebar.tsx           | 35 +++++++++++++++-
+ .../sidebar/SidebarProjectFolderHeader.tsx    | 40 ++++++++++++++++++-
+ 2 files changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 5d9e0310af..9668d8fb52 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -1285,6 +1285,30 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     const target = entry?.targetProject ?? group;
+     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
+   });
++  const projectSortOrder = useClientSettings((s) => s.sidebarProjectSortOrder);
++  const hasManualProjectOrder = useUiStateStore((store) => store.projectOrder.length > 0);
++  const reorderProjects = useUiStateStore((store) => store.reorderProjects);
++  const openFolderGroups =
++    projectSortOrder === "manual" && hasManualProjectOrder
++      ? projectGroups.filter((project) => !project.archived)
++      : scopeGroups;
++  const allFolderGroups = [
++    ...openFolderGroups,
++    ...projectGroups.filter((project) => project.archived),
++  ];
++  const projectFolderOrderKeys = (group: SidebarProjectSnapshot) =>
++    group.memberProjects.map((member) => member.physicalProjectKey);
++  const reorderProjectFolder = useStableCallback(
++    (draggedProjectKey: string, target: SidebarProjectSnapshot) => {
++      const dragged = allFolderGroups.find((group) => group.projectKey === draggedProjectKey);
++      if (dragged === undefined || dragged.archived !== target.archived) return;
++      reorderProjects(
++        allFolderGroups.flatMap(projectFolderOrderKeys),
++        projectFolderOrderKeys(dragged),
++        projectFolderOrderKeys(target),
++      );
++    },
++  );
+   const handleProjectFolderContextMenu = useStableCallback(
+     (
+       group: SidebarProjectSnapshot,
+@@ -1381,8 +1405,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     folderGroups: boringSidebarEnabled
+       ? scopedProjectGroups.length === 0
+         ? // An archived project keeps a folder for its active threads, below the rest.
+-          [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
+-        : scopedProjectGroups
++          allFolderGroups
++        : projectSortOrder === "manual" && hasManualProjectOrder
++          ? openFolderGroups.filter((project) =>
++              chosenProjectScopeKeys.includes(project.projectKey),
++            )
++          : scopedProjectGroups
+       : null,
+     keepEmptyFolders: (group) =>
+       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
+@@ -3641,6 +3669,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                               onToggle={toggleProjectFolder}
+                               onNewThread={startThreadInProjectFolder}
+                               onContextMenu={handleProjectFolderContextMenu}
++                              onReorder={
++                                projectSortOrder === "manual" ? reorderProjectFolder : undefined
++                              }
+                             />,
+                           );
+                           for (const thread of folder.threads) {
+diff --git a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+index 8c4f6131df..ec1fed35cc 100644
+--- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+@@ -3,7 +3,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
+ import type { ContextMenuSource } from "@t3tools/contracts";
+ import { ChevronDownIcon, SquarePenIcon } from "lucide-react";
+ import { msg, T, useGT, useMessages, Var } from "gt-react";
+-import { memo } from "react";
++import { memo, useState, type DragEvent } from "react";
+ 
+ import { cn } from "~/lib/utils";
+ import { contextMenuSourceOf } from "../../contextMenuSource";
+@@ -28,6 +28,8 @@ const FOLDER_DOT_LABEL = {
+   working: msg(", working", { $context: "project folder status, read after its name" }),
+ } as const;
+ 
++const PROJECT_FOLDER_DRAG_TYPE = "application/x-t3-project-folder";
++
+ /** The folder's sidebar tree row; its thread rows name it as their parent. */
+ export function sidebarFolderRowId(projectKey: string) {
+   return `folder:${projectKey}`;
+@@ -49,12 +51,18 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+     position: { x: number; y: number },
+     source: ContextMenuSource,
+   ) => void;
++  /** Set when project order is manual: a folder dropped on this one moves next to it. */
++  onReorder?: (draggedProjectKey: string, target: SidebarProjectSnapshot) => void;
+ }) {
+   const gt = useGT();
+   const m = useMessages();
+   const { group, collapsed, hiddenThreads } = props;
+   const rowId = sidebarFolderRowId(group.projectKey);
+   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
++  const [isDropTarget, setIsDropTarget] = useState(false);
++  const reorderable = props.onReorder !== undefined;
++  const acceptsFolderDrop = (event: DragEvent) =>
++    reorderable && event.dataTransfer.types.includes(PROJECT_FOLDER_DRAG_TYPE);
+   const dot = collapsed
+     ? resolveSidebarFolderDot(
+         hiddenThreads.map((thread) => ({
+@@ -72,11 +80,36 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+     <li
+       data-testid="sidebar-project-folder"
+       className="group/project-folder relative mt-2 list-none first:mt-0"
++      onDragOver={(event) => {
++        if (!acceptsFolderDrop(event)) return;
++        event.preventDefault();
++        event.dataTransfer.dropEffect = "move";
++        setIsDropTarget(true);
++      }}
++      onDragLeave={(event) => {
++        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
++        setIsDropTarget(false);
++      }}
++      onDrop={(event) => {
++        if (!acceptsFolderDrop(event)) return;
++        event.preventDefault();
++        setIsDropTarget(false);
++        const draggedProjectKey = event.dataTransfer.getData(PROJECT_FOLDER_DRAG_TYPE);
++        if (draggedProjectKey !== "" && draggedProjectKey !== group.projectKey) {
++          props.onReorder?.(draggedProjectKey, group);
++        }
++      }}
+     >
+       <button
+         type="button"
+         data-sidebar-row={rowId}
+         aria-expanded={!collapsed}
++        draggable={reorderable}
++        onDragStart={(event) => {
++          if (!reorderable) return;
++          event.dataTransfer.setData(PROJECT_FOLDER_DRAG_TYPE, group.projectKey);
++          event.dataTransfer.effectAllowed = "move";
++        }}
+         onClick={() => props.onToggle(group)}
+         onContextMenu={(event) => {
+           event.preventDefault();
+@@ -86,7 +119,10 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+             contextMenuSourceOf(event),
+           );
+         }}
+-        className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++        className={cn(
++          "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++          isDropTarget && "ring-1 ring-inset ring-primary/70",
++        )}
+       >
+         <ProjectFavicon project={group} className="size-4 shrink-0" />
+         <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
+-- 
+2.43.0
+

@@ -1,0 +1,594 @@
+From 954114c0cd8c3cbf6a952aa1fb7adde777df0054 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:13 +0000
+Subject: [PATCH 07/33] t3-ava: pinned task list above composer
+
+---
+ apps/web/src/components/ChatView.tsx          |  11 +
+ apps/web/src/components/chat/ChatComposer.tsx |   3 +
+ .../chat/PinnedTaskList.browser.test.tsx      |  70 ++++++
+ .../chat/PinnedTaskList.logic.test.ts         | 136 ++++++++++++
+ .../components/chat/PinnedTaskList.logic.ts   |  87 ++++++++
+ .../src/components/chat/PinnedTaskList.tsx    | 199 ++++++++++++++++++
+ 6 files changed, 506 insertions(+)
+ create mode 100644 apps/web/src/components/chat/PinnedTaskList.browser.test.tsx
+ create mode 100644 apps/web/src/components/chat/PinnedTaskList.logic.test.ts
+ create mode 100644 apps/web/src/components/chat/PinnedTaskList.logic.ts
+ create mode 100644 apps/web/src/components/chat/PinnedTaskList.tsx
+
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index bca4f3563d..204b73651e 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -217,6 +217,7 @@ import { GuestPendingMessages } from "./chat/GuestShareControls";
+ import { useDeviceState } from "~/state/device";
+ import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
+ import { ComposerContextPermissions } from "./ComposerContextPermissions";
++import { PinnedTaskList } from "./chat/PinnedTaskList";
+ import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
+ import { isEditableFocused } from "../lib/editableFocus";
+ import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+@@ -3921,6 +3922,16 @@ export default function ChatView(props: ChatViewProps) {
+                                     ? EMPTY_COMPOSER_BANNER_ITEMS
+                                     : composerBannerItems
+                                 }
++                                pinnedShelf={
++                                  isDraftHeroState ? null : (
++                                    <PinnedTaskList
++                                      key={`pinned-tasks:${routeThreadKey}`}
++                                      turnItems={serverProjection?.turnItems ?? EMPTY_TURN_ITEMS}
++                                      isWorking={isWorking}
++                                      activeRunId={activeRunningTurnId}
++                                    />
++                                  )
++                                }
+                                 resumeCompactionTokens={resumeCompactionTokens}
+                                 keepFullHistory={keepFullHistory}
+                                 onToggleKeepFullHistory={toggleKeepFullHistoryStable}
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 5b4958f95a..4c521a71e5 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -72,6 +72,7 @@ import {
+   useLayoutEffect,
+   useRef,
+   useState,
++  type ReactNode,
+ } from "react";
+ import { msg, T, useGT, useMessages, Var } from "gt-react";
+ import { flushSync } from "react-dom";
+@@ -411,6 +412,7 @@ export interface ChatComposerProps {
+   isPreparingWorktree: boolean;
+   canSteer: boolean;
+   bannerItems: readonly ComposerBannerStackItem[];
++  pinnedShelf?: ReactNode;
+   resumeCompactionTokens: number | null;
+   keepFullHistory: boolean;
+   onToggleKeepFullHistory: () => void;
+@@ -3710,6 +3712,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     >
+       <ComposerBanner.Dock>
+         <ComposerBanner.Column>
++          {props.pinnedShelf}
+           <ComposerBannerStack items={shelfItems} />
+           {showComposerTopDrawer ? (
+             <ComposerBanner.Attachment>
+diff --git a/apps/web/src/components/chat/PinnedTaskList.browser.test.tsx b/apps/web/src/components/chat/PinnedTaskList.browser.test.tsx
+new file mode 100644
+index 0000000000..fe451562d1
+--- /dev/null
++++ b/apps/web/src/components/chat/PinnedTaskList.browser.test.tsx
+@@ -0,0 +1,70 @@
++import "~/index.css";
++import { PlanId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { expect, it } from "vite-plus/test";
++
++import { render } from "../../../test/render";
++import { ComposerBanner } from "./ComposerBanner";
++import { PinnedTaskList } from "./PinnedTaskList";
++
++function makeTodoItem(
++  id: string,
++  steps: Array<{ id: string; text: string; status: "pending" | "running" | "completed" }>,
++) {
++  return {
++    id: TurnItemId.make(id),
++    threadId: ThreadId.make("thread-1"),
++    runId: RunId.make("run-1"),
++    nodeId: null,
++    providerThreadId: null,
++    providerTurnId: null,
++    nativeItemRef: null,
++    parentItemId: null,
++    ordinal: 1,
++    status: "completed" as const,
++    title: null,
++    startedAt: null,
++    completedAt: null,
++    updatedAt: DateTime.makeUnsafe("2026-11-27T12:00:00Z"),
++    type: "todo_list" as const,
++    planId: PlanId.make("plan-1"),
++    steps,
++  };
++}
++
++it("renders collapsed summary, expands to show all steps, and reappears on a newer todo item after dismissal", async () => {
++  const first = makeTodoItem("todo-1", [
++    { id: "1", text: "Inspect codebase", status: "completed" },
++    { id: "2", text: "Implement pinned task list", status: "running" },
++    { id: "3", text: "Verify in Chromium", status: "pending" },
++  ]);
++
++  await using screen = await render(
++    <ComposerBanner.Column>
++      <PinnedTaskList turnItems={[first]} isWorking activeRunId={RunId.make("run-1")} />
++    </ComposerBanner.Column>,
++  );
++
++  await expect.element(screen.getByText("Tasks 1/3")).toBeVisible();
++  await expect.element(screen.getByText("Implement pinned task list")).toBeVisible();
++  await expect.element(screen.getByText("Inspect codebase")).not.toBeInTheDocument();
++
++  await screen.getByRole("button", { name: "Expand task list" }).click();
++  await expect.element(screen.getByText("Inspect codebase")).toBeVisible();
++  await expect.element(screen.getByText("Verify in Chromium")).toBeVisible();
++
++  await screen.getByRole("button", { name: "Hide task list" }).click();
++  await expect.element(screen.getByText("Tasks 1/3")).not.toBeInTheDocument();
++
++  const second = makeTodoItem("todo-2", [
++    { id: "1", text: "Inspect codebase", status: "completed" },
++    { id: "2", text: "Implement pinned task list", status: "completed" },
++    { id: "3", text: "Verify in Chromium", status: "running" },
++  ]);
++  await screen.rerender(
++    <ComposerBanner.Column>
++      <PinnedTaskList turnItems={[first, second]} isWorking activeRunId={RunId.make("run-1")} />
++    </ComposerBanner.Column>,
++  );
++  await expect.element(screen.getByText("Tasks 2/3")).toBeVisible();
++});
+diff --git a/apps/web/src/components/chat/PinnedTaskList.logic.test.ts b/apps/web/src/components/chat/PinnedTaskList.logic.test.ts
+new file mode 100644
+index 0000000000..f7656f2946
+--- /dev/null
++++ b/apps/web/src/components/chat/PinnedTaskList.logic.test.ts
+@@ -0,0 +1,136 @@
++import type { OrchestrationV2PlanStep, RunId, TurnItemId } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
++import { describe, expect, it } from "vite-plus/test";
++
++import { derivePinnedTaskList } from "./PinnedTaskList.logic";
++
++type TodoTurnItem = Extract<ThreadStructure["turnItems"][number], { readonly type: "todo_list" }>;
++
++function makeTodoItem(overrides: {
++  id: string;
++  runId?: string | null;
++  status?: TodoTurnItem["status"];
++  steps: ReadonlyArray<OrchestrationV2PlanStep>;
++  explanation?: string;
++}): TodoTurnItem {
++  return {
++    id: overrides.id as TurnItemId,
++    type: "todo_list",
++    runId: (overrides.runId ?? "run-1") as RunId | null,
++    status: overrides.status ?? "completed",
++    steps: [...overrides.steps],
++    ...(overrides.explanation !== undefined ? { explanation: overrides.explanation } : {}),
++  } as unknown as TodoTurnItem;
++}
++
++describe("derivePinnedTaskList", () => {
++  it("returns null when there are no todo_list items", () => {
++    expect(
++      derivePinnedTaskList({
++        turnItems: [],
++        isWorking: true,
++        activeRunId: "run-1" as RunId,
++      }),
++    ).toBeNull();
++  });
++
++  it("picks the latest non-cancelled, non-empty todo_list item", () => {
++    const older = makeTodoItem({
++      id: "todo-1",
++      steps: [{ id: "1", text: "Old step", status: "pending" }],
++    });
++    const newer = makeTodoItem({
++      id: "todo-2",
++      steps: [
++        { id: "1", text: "Read code", status: "completed" },
++        { id: "2", text: "Write patch", status: "running" },
++        { id: "3", text: "Run tests", status: "pending" },
++      ],
++    });
++    const cancelled = makeTodoItem({
++      id: "todo-3",
++      status: "cancelled",
++      steps: [{ id: "1", text: "Cancelled", status: "pending" }],
++    });
++    const empty = makeTodoItem({
++      id: "todo-4",
++      steps: [],
++    });
++
++    const result = derivePinnedTaskList({
++      turnItems: [older, newer, cancelled, empty],
++      isWorking: true,
++      activeRunId: "run-1" as RunId,
++    });
++
++    expect(result).not.toBeNull();
++    expect(result?.itemId).toBe("todo-2");
++    expect(result?.completedCount).toBe(1);
++    expect(result?.runningCount).toBe(1);
++    expect(result?.pendingCount).toBe(1);
++    expect(result?.totalCount).toBe(3);
++    expect(result?.allCompleted).toBe(false);
++    expect(result?.currentStep?.text).toBe("Write patch");
++  });
++
++  it("falls back to first pending step when none is running", () => {
++    const item = makeTodoItem({
++      id: "todo-1",
++      steps: [
++        { id: "1", text: "Done", status: "completed" },
++        { id: "2", text: "Next up", status: "pending" },
++      ],
++    });
++
++    const result = derivePinnedTaskList({
++      turnItems: [item],
++      isWorking: false,
++      activeRunId: null,
++    });
++
++    expect(result?.currentStep?.text).toBe("Next up");
++    expect(result?.allCompleted).toBe(false);
++  });
++
++  it("hides when all steps are completed and the thread is idle", () => {
++    const item = makeTodoItem({
++      id: "todo-1",
++      runId: "run-1",
++      steps: [
++        { id: "1", text: "Step A", status: "completed" },
++        { id: "2", text: "Step B", status: "completed" },
++      ],
++    });
++
++    expect(
++      derivePinnedTaskList({
++        turnItems: [item],
++        isWorking: false,
++        activeRunId: null,
++      }),
++    ).toBeNull();
++  });
++
++  it("keeps a completed checklist visible while its own active run is finishing, then hides on a later run", () => {
++    const item = makeTodoItem({
++      id: "todo-1",
++      runId: "run-1",
++      steps: [{ id: "1", text: "Step A", status: "completed" }],
++    });
++
++    const duringSameRun = derivePinnedTaskList({
++      turnItems: [item],
++      isWorking: true,
++      activeRunId: "run-1" as RunId,
++    });
++    expect(duringSameRun?.allCompleted).toBe(true);
++    expect(duringSameRun?.currentStep).toBeNull();
++
++    const duringNextRun = derivePinnedTaskList({
++      turnItems: [item],
++      isWorking: true,
++      activeRunId: "run-2" as RunId,
++    });
++    expect(duringNextRun).toBeNull();
++  });
++});
+diff --git a/apps/web/src/components/chat/PinnedTaskList.logic.ts b/apps/web/src/components/chat/PinnedTaskList.logic.ts
+new file mode 100644
+index 0000000000..bc80d2d1cd
+--- /dev/null
++++ b/apps/web/src/components/chat/PinnedTaskList.logic.ts
+@@ -0,0 +1,87 @@
++import type { OrchestrationV2PlanStep, RunId, TurnItemId } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
++
++export interface PinnedTaskListState {
++  readonly itemId: TurnItemId;
++  readonly runId: RunId | null;
++  readonly steps: ReadonlyArray<OrchestrationV2PlanStep>;
++  readonly explanation: string | null;
++  readonly completedCount: number;
++  readonly runningCount: number;
++  readonly pendingCount: number;
++  readonly totalCount: number;
++  readonly allCompleted: boolean;
++  readonly currentStep: OrchestrationV2PlanStep | null;
++}
++
++/**
++ * Derive the pinned task list from the thread's latest non-cancelled `todo_list` turn item.
++ *
++ * Stays visible while any step is incomplete (even between turns), or while the active run is
++ * still finishing after checking off its final step. Automatically hides once every step is
++ * completed and the run is idle, or once a subsequent run begins.
++ */
++export function derivePinnedTaskList(input: {
++  readonly turnItems: ThreadStructure["turnItems"];
++  readonly isWorking: boolean;
++  readonly activeRunId: RunId | null;
++}): PinnedTaskListState | null {
++  const { turnItems, isWorking, activeRunId } = input;
++  let latest: Extract<ThreadStructure["turnItems"][number], { readonly type: "todo_list" }> | null =
++    null;
++
++  for (let index = turnItems.length - 1; index >= 0; index -= 1) {
++    const candidate = turnItems[index];
++    if (
++      candidate?.type === "todo_list" &&
++      candidate.status !== "cancelled" &&
++      candidate.steps.length > 0
++    ) {
++      latest = candidate;
++      break;
++    }
++  }
++
++  if (latest === null) return null;
++
++  let completedCount = 0;
++  let runningCount = 0;
++  let pendingCount = 0;
++  let firstRunning: OrchestrationV2PlanStep | null = null;
++  let firstPending: OrchestrationV2PlanStep | null = null;
++
++  for (const step of latest.steps) {
++    if (step.status === "completed") {
++      completedCount += 1;
++    } else if (step.status === "running") {
++      runningCount += 1;
++      firstRunning ??= step;
++    } else {
++      pendingCount += 1;
++      firstPending ??= step;
++    }
++  }
++
++  const totalCount = latest.steps.length;
++  const allCompleted = completedCount === totalCount;
++
++  if (allCompleted) {
++    const belongsToActiveRun = isWorking && (activeRunId === null || latest.runId === activeRunId);
++    if (!belongsToActiveRun) {
++      return null;
++    }
++  }
++
++  return {
++    itemId: latest.id,
++    runId: latest.runId,
++    steps: latest.steps,
++    explanation: latest.explanation?.trim() || null,
++    completedCount,
++    runningCount,
++    pendingCount,
++    totalCount,
++    allCompleted,
++    currentStep: firstRunning ?? firstPending,
++  };
++}
+diff --git a/apps/web/src/components/chat/PinnedTaskList.tsx b/apps/web/src/components/chat/PinnedTaskList.tsx
+new file mode 100644
+index 0000000000..66a3ed7905
+--- /dev/null
++++ b/apps/web/src/components/chat/PinnedTaskList.tsx
+@@ -0,0 +1,199 @@
++import type { RunId } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
++import { useGT } from "gt-react";
++import {
++  CheckCircle2Icon,
++  ChevronDownIcon,
++  ChevronUpIcon,
++  CircleDotIcon,
++  CircleIcon,
++  ListTodoIcon,
++  Loader2Icon,
++  XIcon,
++} from "lucide-react";
++import { useState } from "react";
++
++import { cn } from "~/lib/utils";
++import { Button } from "../ui/button";
++import { ComposerBanner } from "./ComposerBanner";
++import { derivePinnedTaskList } from "./PinnedTaskList.logic";
++
++const FADE_IN =
++  "transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none";
++
++/**
++ * Collapsible pinned task list tucked directly above the composer so the agent's active
++ * checklist stays visible even when tool output scrolls it out of the timeline.
++ */
++export function PinnedTaskList(props: {
++  readonly turnItems: ThreadStructure["turnItems"];
++  readonly isWorking: boolean;
++  readonly activeRunId: RunId | null;
++}) {
++  const gt = useGT();
++  const [expanded, setExpanded] = useState(false);
++  const [dismissedItemId, setDismissedItemId] = useState<string | null>(null);
++
++  const taskList = derivePinnedTaskList({
++    turnItems: props.turnItems,
++    isWorking: props.isWorking,
++    activeRunId: props.activeRunId,
++  });
++
++  if (taskList === null || dismissedItemId === taskList.itemId) {
++    return null;
++  }
++
++  const progressPercent = Math.round((taskList.completedCount / taskList.totalCount) * 100);
++  const summaryLabel = gt("Tasks {done}/{total}", {
++    done: taskList.completedCount,
++    total: taskList.totalCount,
++  });
++
++  return (
++    <ComposerBanner.Attachment
++      data-pinned-task-list="true"
++      data-expanded={expanded ? "true" : "false"}
++      className={FADE_IN}
++    >
++      <ComposerBanner.Root variant="default">
++        <ComposerBanner.Row>
++          <ComposerBanner.Icon
++            className={cn(
++              taskList.allCompleted
++                ? "text-success-foreground"
++                : taskList.runningCount > 0 && props.isWorking
++                  ? "text-foreground"
++                  : "text-muted-foreground",
++            )}
++          >
++            {taskList.allCompleted ? (
++              <CheckCircle2Icon />
++            ) : taskList.runningCount > 0 && props.isWorking ? (
++              <Loader2Icon className="animate-spin" />
++            ) : (
++              <ListTodoIcon />
++            )}
++          </ComposerBanner.Icon>
++
++          <ComposerBanner.Content className="min-w-0">
++            <button
++              type="button"
++              aria-expanded={expanded}
++              onClick={() => setExpanded((current) => !current)}
++              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-start outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++            >
++              <span className="shrink-0 font-medium tabular-nums text-foreground/90">
++                {summaryLabel}
++              </span>
++              {taskList.currentStep ? (
++                <>
++                  <ComposerBanner.Separator />
++                  <span className="min-w-0 truncate text-muted-foreground">
++                    {taskList.currentStep.text}
++                  </span>
++                </>
++              ) : (
++                <>
++                  <ComposerBanner.Separator />
++                  <span className="min-w-0 truncate text-muted-foreground">
++                    {gt("All tasks completed")}
++                  </span>
++                </>
++              )}
++            </button>
++          </ComposerBanner.Content>
++
++          <ComposerBanner.Actions>
++            <span
++              aria-hidden
++              className="hidden h-1 w-10 overflow-hidden rounded-full bg-muted-foreground/20 sm:inline-block"
++            >
++              <span
++                className={cn(
++                  "block h-full rounded-full transition-[width] duration-200",
++                  taskList.allCompleted ? "bg-success" : "bg-foreground/70",
++                )}
++                style={{ width: `${progressPercent}%` }}
++              />
++            </span>
++            <Button
++              size="icon-xs"
++              variant="ghost"
++              aria-label={expanded ? gt("Collapse task list") : gt("Expand task list")}
++              onClick={() => setExpanded((current) => !current)}
++            >
++              {expanded ? (
++                <ChevronUpIcon className="size-3.5" />
++              ) : (
++                <ChevronDownIcon className="size-3.5" />
++              )}
++            </Button>
++            <Button
++              size="icon-xs"
++              variant="ghost"
++              aria-label={gt("Hide task list")}
++              onClick={() => setDismissedItemId(taskList.itemId)}
++            >
++              <XIcon className="size-3.5" />
++            </Button>
++          </ComposerBanner.Actions>
++        </ComposerBanner.Row>
++
++        {expanded ? (
++          <ComposerBanner.Scroll className="mt-1 max-h-48 border-t border-border/50 pt-1.5 pb-0.5">
++            <ComposerBanner.Children>
++              {taskList.steps.map((step) => {
++                const isDone = step.status === "completed";
++                const isRunning = step.status === "running";
++                return (
++                  <div
++                    key={step.id}
++                    data-task-step-status={step.status}
++                    className="grid grid-cols-[var(--composer-banner-icon-column)_minmax(0,1fr)] items-start gap-x-1 py-0.5 text-xs/4"
++                  >
++                    <span
++                      aria-hidden
++                      className={cn(
++                        "flex w-(--composer-banner-icon-column) items-center justify-center pt-0.5 [&>svg]:size-3",
++                        isDone
++                          ? "text-success-foreground/80"
++                          : isRunning
++                            ? "text-foreground"
++                            : "text-muted-foreground/60",
++                      )}
++                    >
++                      {isDone ? (
++                        <CheckCircle2Icon />
++                      ) : isRunning ? (
++                        props.isWorking ? (
++                          <Loader2Icon className="animate-spin" />
++                        ) : (
++                          <CircleDotIcon />
++                        )
++                      ) : (
++                        <CircleIcon />
++                      )}
++                    </span>
++                    <span
++                      className={cn(
++                        "min-w-0 wrap-anywhere",
++                        isDone
++                          ? "text-muted-foreground/70 line-through"
++                          : isRunning
++                            ? "font-medium text-foreground"
++                            : "text-muted-foreground",
++                      )}
++                    >
++                      {step.text}
++                    </span>
++                  </div>
++                );
++              })}
++            </ComposerBanner.Children>
++          </ComposerBanner.Scroll>
++        ) : null}
++      </ComposerBanner.Root>
++    </ComposerBanner.Attachment>
++  );
++}
+-- 
+2.43.0
+

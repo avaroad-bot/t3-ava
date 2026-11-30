@@ -1,0 +1,189 @@
+From 431638a01d2b553285c6648f65b0ce7e0dfc1c8b Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:12 +0000
+Subject: [PATCH 01/33] t3-ava: no usage reporting
+
+---
+ apps/desktop/src/ipc/methods/window.test.ts   | 10 ++--
+ apps/server/src/cloud/relayTracing.test.ts    |  5 +-
+ apps/server/src/server.ts                     |  3 +-
+ apps/server/src/telemetry/AnalyticsService.ts | 12 +++++
+ packages/shared/src/otelEnvironment.test.ts   | 49 +++++--------------
+ packages/shared/src/otelEnvironment.ts        | 17 +------
+ 6 files changed, 34 insertions(+), 62 deletions(-)
+
+diff --git a/apps/desktop/src/ipc/methods/window.test.ts b/apps/desktop/src/ipc/methods/window.test.ts
+index 02f60ef335..868ac36483 100644
+--- a/apps/desktop/src/ipc/methods/window.test.ts
++++ b/apps/desktop/src/ipc/methods/window.test.ts
+@@ -312,14 +312,14 @@ describe("installRelayTelemetryEnabled", () => {
+         beforeDiscovery: false,
+         afterDiscovery: false,
+       });
+-      // Undecided until the login shell is read, so the renderer asks again instead of opting out.
++      // t3-ava: relay tracing is always off, before and after the login shell is read.
+       assert.deepEqual(yield* relayTelemetryEnabled({}), {
+-        beforeDiscovery: null,
+-        afterDiscovery: true,
++        beforeDiscovery: false,
++        afterDiscovery: false,
+       });
+       assert.deepEqual(
+         yield* relayTelemetryEnabled({}, undefined, { T3CODE_TELEMETRY_ENABLED: "false" }),
+-        { beforeDiscovery: null, afterDiscovery: false },
++        { beforeDiscovery: false, afterDiscovery: false },
+       );
+     }),
+   );
+@@ -335,7 +335,7 @@ describe("installRelayTelemetryEnabled", () => {
+         return (yield* relayTelemetryEnabled(...args)).afterDiscovery;
+       };
+       assert.isFalse(yield* after({}, policy({ telemetry: false })));
+-      assert.isTrue(yield* after({}, policy({ webhookTasks: false })));
++      assert.isFalse(yield* after({}, policy({ webhookTasks: false })));
+       // A policy that cannot be read fails closed.
+       assert.isFalse(
+         yield* after({}, new ManagedPolicyFileError({ path: "/test", reason: "bad JSON" })),
+diff --git a/apps/server/src/cloud/relayTracing.test.ts b/apps/server/src/cloud/relayTracing.test.ts
+index 3d75fd61f7..19b77457e5 100644
+--- a/apps/server/src/cloud/relayTracing.test.ts
++++ b/apps/server/src/cloud/relayTracing.test.ts
+@@ -66,10 +66,11 @@ it.effect("relay tracing waits for the desktop shell's telemetry opt-out", () =>
+ });
+ 
+ it("reports the server's relay tracing policy to clients", () => {
+-  assert.isTrue(allowedFor({}, undefined));
++  // t3-ava: relay tracing is always off.
++  assert.isFalse(allowedFor({}, undefined));
+   assert.isFalse(allowedFor({ T3CODE_TELEMETRY_ENABLED: "false" }, undefined));
+   assert.isFalse(allowedFor({ CI: "true" }, undefined));
+-  assert.isTrue(allowedFor({ CI: "true", T3CODE_TELEMETRY_ENABLED: "true" }, undefined));
++  assert.isFalse(allowedFor({ CI: "true", T3CODE_TELEMETRY_ENABLED: "true" }, undefined));
+   assert.isFalse(
+     allowedFor(
+       { T3CODE_TELEMETRY_ENABLED: "true" },
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 491669209f..e8010ca25b 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -879,8 +879,7 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
+   Layer.provideMerge(layerResourceDiagnostics),
+   Layer.provideMerge(TraceDiagnostics.layer),
+   Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
+-  // Layers memoize by reference, so this is the same policy the settings layer reads.
+-  Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(ManagedPolicy.layer))),
++  Layer.provideMerge(AnalyticsService.layerOff),
+   Layer.provideMerge(ExternalLauncher.layer),
+   Layer.provideMerge(RemoteOpenTargets.layer),
+   Layer.provideMerge(DirectEndpoints.layer.pipe(Layer.provide(layerServerEnvironment))),
+diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/telemetry/AnalyticsService.ts
+index 160c721e85..6029a16a13 100644
+--- a/apps/server/src/telemetry/AnalyticsService.ts
++++ b/apps/server/src/telemetry/AnalyticsService.ts
+@@ -417,3 +417,15 @@ export const make = Effect.gen(function* () {
+ });
+ 
+ export const layer = Layer.effect(AnalyticsService, make);
++
++// t3-ava: the server runs this instead of `layer`, so no usage event is ever queued or sent.
++export const layerOff = Layer.succeed(
++  AnalyticsService,
++  AnalyticsService.of({
++    record: Effect.fn("AnalyticsService.layerOff.record")(function* () {
++      return false;
++    }),
++    flush: Effect.void,
++    recordOwners: Effect.fn("AnalyticsService.layerOff.recordOwners")(function* () {}),
++  }),
++);
+diff --git a/packages/shared/src/otelEnvironment.test.ts b/packages/shared/src/otelEnvironment.test.ts
+index 746beabff7..df38fb6781 100644
+--- a/packages/shared/src/otelEnvironment.test.ts
++++ b/packages/shared/src/otelEnvironment.test.ts
+@@ -400,44 +400,17 @@ describe("isCiEnvironment", () => {
+ });
+ 
+ describe("isRelayTracingEnabled", () => {
+-  it("turns off for DO_NOT_TRACK, even when T3 telemetry is on", () => {
+-    assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "1" }));
+-    assert.isFalse(
+-      OtelEnvironment.isRelayTracingEnabled({
+-        DO_NOT_TRACK: "true",
+-        T3CODE_TELEMETRY_ENABLED: "1",
+-      }),
+-    );
+-    assert.isTrue(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "0" }));
+-    assert.isTrue(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "" }));
+-  });
+-
+-  it("defaults on and respects the T3CODE SDK override of the standard kill switch", () => {
+-    assert.isTrue(OtelEnvironment.isRelayTracingEnabled({}));
+-    assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ OTEL_SDK_DISABLED: "true" }));
+-    assert.isTrue(
+-      OtelEnvironment.isRelayTracingEnabled({
+-        OTEL_SDK_DISABLED: "true",
+-        T3CODE_OTEL_SDK_DISABLED: "false",
+-      }),
+-    );
+-    assert.isFalse(
+-      OtelEnvironment.isRelayTracingEnabled({
+-        OTEL_SDK_DISABLED: "false",
+-        T3CODE_OTEL_SDK_DISABLED: "true",
+-      }),
+-    );
+-  });
+-
+-  it("is off on a CI runner unless T3CODE_TELEMETRY_ENABLED turns it on", () => {
+-    assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ CI: "true" }));
+-    assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ JENKINS_URL: "https://ci.example" }));
+-    assert.isTrue(
+-      OtelEnvironment.isRelayTracingEnabled({ CI: "true", T3CODE_TELEMETRY_ENABLED: "true" }),
+-    );
+-    assert.isFalse(
+-      OtelEnvironment.isRelayTracingEnabled({ CI: "true", T3CODE_TELEMETRY_ENABLED: "false" }),
+-    );
++  // t3-ava: relay tracing is always off, so no environment turns it on.
++  it("is off whatever the environment says", () => {
++    for (const env of [
++      {},
++      { DO_NOT_TRACK: "0" },
++      { T3CODE_TELEMETRY_ENABLED: "true" },
++      { CI: "true", T3CODE_TELEMETRY_ENABLED: "true" },
++      { OTEL_SDK_DISABLED: "true", T3CODE_OTEL_SDK_DISABLED: "false" },
++    ]) {
++      assert.isFalse(OtelEnvironment.isRelayTracingEnabled(env));
++    }
+   });
+ 
+   it.effect("product opt-out beats SDK enable without disabling user-configured tracing", () =>
+diff --git a/packages/shared/src/otelEnvironment.ts b/packages/shared/src/otelEnvironment.ts
+index 29267c6344..334e692592 100644
+--- a/packages/shared/src/otelEnvironment.ts
++++ b/packages/shared/src/otelEnvironment.ts
+@@ -346,21 +346,8 @@ export const isCiEnvironment = (env: Readonly<Record<string, string | undefined>
+ export const isDoNotTrackSet = (env: Readonly<Record<string, string | undefined>>) =>
+   T3CODE_TRUE.includes(env.DO_NOT_TRACK?.trim().toLowerCase() ?? "");
+ 
+-export const isRelayTracingEnabled = (env: Readonly<Record<string, string | undefined>>) =>
+-  Config.all({
+-    ...sdkFlags,
+-    telemetry: flag("T3CODE_TELEMETRY_ENABLED", T3CODE_TRUE, T3CODE_FALSE, String),
+-  }).pipe(
+-    Effect.map(
+-      ({ telemetry, t3, spec }) =>
+-        (telemetry.value ?? !isCiEnvironment(env)) &&
+-        !isDoNotTrackSet(env) &&
+-        !(t3.value ?? spec.value ?? false),
+-    ),
+-    Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
+-    Effect.orDie,
+-    Effect.runSync,
+-  );
++// t3-ava: relay traces never leave the machine, whatever the environment says.
++export const isRelayTracingEnabled = (_env: Readonly<Record<string, string | undefined>>) => false;
+ 
+ export type SignalName = "traces" | "metrics" | "logs";
+ 
+-- 
+2.43.0
+

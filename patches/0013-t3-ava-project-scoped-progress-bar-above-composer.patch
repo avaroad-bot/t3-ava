@@ -1,0 +1,1215 @@
+From 53d111d6f5a4c0489910497ce42d169366c3eb96 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:15 +0000
+Subject: [PATCH 13/33] t3-ava: project-scoped progress bar above composer
+
+---
+ apps/server/src/auth/RpcAuthorization.ts      |   1 +
+ apps/server/src/avaProgress.test.ts           | 183 ++++++++++++++++++
+ apps/server/src/avaProgress.ts                | 183 ++++++++++++++++++
+ .../src/observability/RpcInstrumentation.ts   |   1 +
+ apps/server/src/ws.ts                         |   2 +
+ apps/web/src/components/ChatView.tsx          |  21 ++
+ apps/web/src/components/chat/ChatComposer.tsx |   2 +
+ .../chat/JobProgressBand.browser.test.tsx     | 139 +++++++++++++
+ .../chat/JobProgressBand.logic.test.ts        | 117 +++++++++++
+ .../components/chat/JobProgressBand.logic.ts  | 134 +++++++++++++
+ .../src/components/chat/JobProgressBand.tsx   | 154 +++++++++++++++
+ apps/web/src/state/avaProgress.ts             |  28 +++
+ apps/web/test/fakeEnvironment.ts              |   1 +
+ packages/contracts/src/avaProgress.ts         |  29 +++
+ packages/contracts/src/index.ts               |   1 +
+ packages/contracts/src/rpc.ts                 |   9 +
+ 16 files changed, 1005 insertions(+)
+ create mode 100644 apps/server/src/avaProgress.test.ts
+ create mode 100644 apps/server/src/avaProgress.ts
+ create mode 100644 apps/web/src/components/chat/JobProgressBand.browser.test.tsx
+ create mode 100644 apps/web/src/components/chat/JobProgressBand.logic.test.ts
+ create mode 100644 apps/web/src/components/chat/JobProgressBand.logic.ts
+ create mode 100644 apps/web/src/components/chat/JobProgressBand.tsx
+ create mode 100644 apps/web/src/state/avaProgress.ts
+ create mode 100644 packages/contracts/src/avaProgress.ts
+
+diff --git a/apps/server/src/auth/RpcAuthorization.ts b/apps/server/src/auth/RpcAuthorization.ts
+index 3c05f45c8f..8684176ce4 100644
+--- a/apps/server/src/auth/RpcAuthorization.ts
++++ b/apps/server/src/auth/RpcAuthorization.ts
+@@ -195,6 +195,7 @@ export const RPC_REQUIRED_SCOPES = {
+   [WS_METHODS.workspaceScanFolders]: AuthFilesystemReadScope,
+   [WS_METHODS.workspaceTaskFolder]: AuthFilesystemReadScope,
+   [WS_METHODS.filesystemGetMetadata]: AuthFilesystemReadScope,
++  [WS_METHODS.avaProgressList]: AuthOrchestrationReadScope,
+   [WS_METHODS.agentSessionsScan]: AuthOrchestrationReadScope,
+   [WS_METHODS.agentSessionsImport]: AuthOrchestrationOperateScope,
+   [WS_METHODS.assetsCreateUrl]: AuthOrchestrationReadScope,
+diff --git a/apps/server/src/avaProgress.test.ts b/apps/server/src/avaProgress.test.ts
+new file mode 100644
+index 0000000000..a43986ed0d
+--- /dev/null
++++ b/apps/server/src/avaProgress.test.ts
+@@ -0,0 +1,183 @@
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import { describe, expect, it } from "@effect/vitest";
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Path from "effect/Path";
++import * as TestClock from "effect/testing/TestClock";
++
++import {
++  AVA_PROGRESS_FINISHED_TTL_MS,
++  AVA_PROGRESS_UNFINISHED_TTL_MS,
++  listAvaProgressJobs,
++  matchesProjectCwd,
++} from "./avaProgress.ts";
++
++const FIXED_NOW_MS = 1_800_000_000_000;
++
++describe("matchesProjectCwd", () => {
++  it("matches exact paths and nested subdirectories without matching sibling prefixes", () => {
++    expect(matchesProjectCwd("/home/dev/project-alpha", "/home/dev/project-alpha")).toBe(
++      true,
++    );
++    expect(
++      matchesProjectCwd("/home/dev/project-alpha/scripts", "/home/dev/project-alpha"),
++    ).toBe(true);
++    expect(matchesProjectCwd("/home/dev/project-alpha0", "/home/dev/project-alpha")).toBe(
++      false,
++    );
++    expect(matchesProjectCwd("/home/dev/alpha-app", "/home/dev/project-alpha")).toBe(false);
++  });
++});
++
++it.layer(NodeServices.layer)("listAvaProgressJobs", (it) => {
++  it.effect(
++    "filters by project, session, and TTL while ignoring malformed and archive files",
++    () =>
++      Effect.gen(function* () {
++        yield* TestClock.setTime(FIXED_NOW_MS);
++        const fs = yield* FileSystem.FileSystem;
++        const pathSvc = yield* Path.Path;
++        const homeDir = yield* fs.makeTempDirectoryScoped({ prefix: "ava-progress-home-" });
++        const progressDir = pathSvc.join(homeDir, ".progress");
++        const projectDir = pathSvc.join(homeDir, "project-alpha");
++        const otherProjectDir = pathSvc.join(homeDir, "project-alpha0");
++        yield* fs.makeDirectory(progressDir, { recursive: true });
++        yield* fs.makeDirectory(pathSvc.join(progressDir, "archive"), { recursive: true });
++
++        const writeJob = (filename: string, payload: unknown, ageMs = 0) =>
++          Effect.gen(function* () {
++            const filePath = pathSvc.join(progressDir, filename);
++            yield* fs.writeFileString(
++              filePath,
++              typeof payload === "string" ? payload : JSON.stringify(payload),
++            );
++            const targetDate = DateTime.toDateUtc(DateTime.makeUnsafe(FIXED_NOW_MS - ageMs));
++            yield* fs.utimes(filePath, targetDate, targetDate);
++          });
++
++        // 1. Running job in matching project (using tilde path) + matching session
++        yield* writeJob("running.json", {
++          started: Math.floor((FIXED_NOW_MS - 60_000) / 1000),
++          startDone: 0,
++          done: 42,
++          total: 330,
++          name: "Index build: docs_v2",
++          step: "batch 42/330",
++          project: "~/project-alpha",
++          session: "sess-a",
++        });
++
++        // 2. Recently finished job in matching project without session tag (kept within 5m)
++        yield* writeJob(
++          "done-recent.json",
++          {
++            started: Math.floor((FIXED_NOW_MS - 120_000) / 1000),
++            done: 100,
++            total: 100,
++            name: "Backfill",
++            step: "finished (exit 0)",
++            project: projectDir,
++          },
++          60_000,
++        );
++
++        // 3. Old finished job (> 5m) -> hidden
++        yield* writeJob(
++          "done-old.json",
++          {
++            started: Math.floor((FIXED_NOW_MS - 600_000) / 1000),
++            done: 100,
++            total: 100,
++            name: "Old done",
++            project: projectDir,
++          },
++          AVA_PROGRESS_FINISHED_TTL_MS + 30_000,
++        );
++
++        // 4. Live feed in matching project subdir -> kept
++        yield* writeJob("live-feed.json", {
++          started: Math.floor((FIXED_NOW_MS - 300_000) / 1000),
++          done: 1204,
++          total: 0,
++          live: true,
++          name: "stream-watcher",
++          step: "1204 events",
++          project: pathSvc.join(projectDir, "scripts"),
++        });
++
++        // 5. Stale unfinished job (> 6h) -> hidden
++        yield* writeJob(
++          "ancient.json",
++          {
++            started: Math.floor((FIXED_NOW_MS - 8 * 3600_000) / 1000),
++            done: 10,
++            total: 100,
++            name: "Ancient",
++            project: projectDir,
++          },
++          AVA_PROGRESS_UNFINISHED_TTL_MS + 60_000,
++        );
++
++        // 6. Sibling-session job in same project -> hidden when sessionIds excludes it
++        yield* writeJob("other-session.json", {
++          started: Math.floor((FIXED_NOW_MS - 30_000) / 1000),
++          done: 5,
++          total: 50,
++          name: "Other thread work",
++          project: projectDir,
++          session: "sess-b",
++        });
++
++        // 7. Unscoped job (no project) -> hidden
++        yield* writeJob("unscoped.json", {
++          started: Math.floor((FIXED_NOW_MS - 10_000) / 1000),
++          done: 5,
++          total: 10,
++          name: "Global job",
++        });
++
++        // 8. Foreign sibling-prefix project -> hidden
++        yield* writeJob("foreign.json", {
++          started: Math.floor((FIXED_NOW_MS - 10_000) / 1000),
++          done: 5,
++          total: 10,
++          name: "Foreign project job",
++          project: otherProjectDir,
++        });
++
++        // 9. Malformed / tmp / archive files -> ignored
++        yield* writeJob("broken.json", "{not-json");
++        yield* writeJob("scratch.tmp", JSON.stringify({ done: 1, total: 2, project: projectDir }));
++        yield* writeJob("archive/old.json", { done: 1, total: 2, project: projectDir });
++
++        const result = yield* listAvaProgressJobs({
++          projectCwd: projectDir,
++          sessionIds: ["sess-a"],
++        }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
++
++        expect(result.jobs.map((job) => job.id)).toEqual([
++          "running",
++          "done-recent",
++          "live-feed",
++        ]);
++        expect(result.jobs[0]?.name).toBe("Index build: docs_v2");
++        expect(result.jobs[0]?.project).toBe(projectDir);
++      }),
++  );
++
++  it.effect("returns an empty list when ~/.progress does not exist", () =>
++    Effect.gen(function* () {
++      const fs = yield* FileSystem.FileSystem;
++      const pathSvc = yield* Path.Path;
++      const homeDir = yield* fs.makeTempDirectoryScoped({ prefix: "ava-progress-empty-" });
++
++      const result = yield* listAvaProgressJobs({
++        projectCwd: pathSvc.join(homeDir, "repo"),
++      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
++
++      expect(result.jobs).toEqual([]);
++    }),
++  );
++});
+diff --git a/apps/server/src/avaProgress.ts b/apps/server/src/avaProgress.ts
+new file mode 100644
+index 0000000000..7d8abec357
+--- /dev/null
++++ b/apps/server/src/avaProgress.ts
+@@ -0,0 +1,183 @@
++import type { AvaProgressJob, AvaProgressListInput, AvaProgressListResult } from "@t3tools/contracts";
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import * as Clock from "effect/Clock";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Option from "effect/Option";
++import * as Path from "effect/Path";
++
++export const AVA_PROGRESS_FINISHED_TTL_MS = 5 * 60 * 1000;
++export const AVA_PROGRESS_UNFINISHED_TTL_MS = 6 * 60 * 60 * 1000;
++
++function stripTrailingSeparators(value: string): string {
++  if (value.length <= 1) return value;
++  return value.replace(/[\\/]+$/, "") || "/";
++}
++
++export function normalizeProjectPath(
++  raw: string | null | undefined,
++  homeDir: string,
++  pathSvc: Pick<Path.Path, "join" | "resolve">,
++): string | null {
++  if (typeof raw !== "string") return null;
++  const trimmed = raw.trim();
++  if (trimmed.length === 0) return null;
++  const expanded =
++    trimmed === "~"
++      ? homeDir
++      : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
++        ? pathSvc.join(homeDir, trimmed.slice(2))
++        : trimmed;
++  return stripTrailingSeparators(pathSvc.resolve(expanded));
++}
++
++export function matchesProjectCwd(jobProject: string, targetProjectCwd: string): boolean {
++  if (jobProject === targetProjectCwd) return true;
++  if (targetProjectCwd === "/") return false;
++  return jobProject.startsWith(`${targetProjectCwd}/`) || jobProject.startsWith(`${targetProjectCwd}\\`);
++}
++
++function asFiniteNumber(value: unknown, fallback: number): number {
++  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
++}
++
++function asTrimmedString(value: unknown): string {
++  return typeof value === "string" ? value.trim() : "";
++}
++
++function parseProgressFile(
++  id: string,
++  rawText: string,
++  updatedAtMs: number,
++  homeDir: string,
++  pathSvc: Pick<Path.Path, "join" | "resolve">,
++): AvaProgressJob | null {
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(rawText);
++  } catch {
++    return null;
++  }
++  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
++    return null;
++  }
++  const record = parsed as Record<string, unknown>;
++  const project = normalizeProjectPath(
++    typeof record.project === "string" ? record.project : null,
++    homeDir,
++    pathSvc,
++  );
++  // Strictly require an explicit project tag so unscoped or foreign jobs never leak into a thread.
++  if (project === null) {
++    return null;
++  }
++
++  const live = record.live === true;
++  const done = Math.max(0, asFiniteNumber(record.done, 0));
++  const total = Math.max(0, asFiniteNumber(record.total, 0));
++  const startDone = Math.max(0, asFiniteNumber(record.startDone, 0));
++  const startedSec = asFiniteNumber(record.started, Math.floor(updatedAtMs / 1000));
++  const name = asTrimmedString(record.name) || id;
++  const step = asTrimmedString(record.step);
++  const sessionRaw = asTrimmedString(record.session);
++
++  return {
++    id,
++    name,
++    step,
++    done,
++    total,
++    startDone,
++    startedSec,
++    updatedAtMs,
++    live,
++    project,
++    session: sessionRaw.length > 0 ? sessionRaw : null,
++  };
++}
++
++function jobSortRank(job: AvaProgressJob): number {
++  if (job.live) return 2;
++  const finished = job.total > 0 && job.done >= job.total;
++  return finished ? 1 : 0;
++}
++
++export const listAvaProgressJobs = Effect.fn("avaProgress.list")(function* (
++  input: AvaProgressListInput,
++  options?: { readonly progressDir?: string },
++): Effect.fn.Return<
++  AvaProgressListResult,
++  never,
++  FileSystem.FileSystem | Path.Path
++> {
++  const fs = yield* FileSystem.FileSystem;
++  const pathSvc = yield* Path.Path;
++  const homeDir = yield* HostProcess.HomeDirectory;
++  const serverNowMs = yield* Clock.currentTimeMillis;
++
++  const targetProjectCwd = normalizeProjectPath(input.projectCwd, homeDir, pathSvc);
++  if (targetProjectCwd === null) {
++    return { jobs: [], serverNowMs };
++  }
++
++  const progressDir = options?.progressDir ?? pathSvc.join(homeDir, ".progress");
++  const entries = yield* fs.readDirectory(progressDir).pipe(
++    Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
++  );
++
++  const sessionIdSet = new Set(
++    (input.sessionIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
++  );
++
++  const jobs: AvaProgressJob[] = [];
++
++  for (const entry of entries) {
++    if (!entry.endsWith(".json") || entry.endsWith(".tmp.json") || entry.startsWith(".")) {
++      continue;
++    }
++    const id = entry.slice(0, -".json".length);
++    if (id.length === 0) continue;
++
++    const fullPath = pathSvc.join(progressDir, entry);
++    const stat = yield* fs.stat(fullPath).pipe(Effect.orElseSucceed(() => null));
++    if (stat === null || stat.type !== "File") continue;
++
++    const updatedAtMs = Option.match(stat.mtime, {
++      onNone: () => serverNowMs,
++      onSome: (date) => date.getTime(),
++    });
++
++    const rawText = yield* fs.readFileString(fullPath).pipe(Effect.orElseSucceed(() => null));
++    if (rawText === null) continue;
++
++    const job = parseProgressFile(id, rawText, updatedAtMs, homeDir, pathSvc);
++    if (job === null) continue;
++
++    if (!matchesProjectCwd(job.project, targetProjectCwd)) {
++      continue;
++    }
++
++    if (job.session !== null && sessionIdSet.size > 0 && !sessionIdSet.has(job.session)) {
++      continue;
++    }
++
++    const ageMs = Math.max(0, serverNowMs - job.updatedAtMs);
++    const finished = !job.live && job.total > 0 && job.done >= job.total;
++    if (finished) {
++      if (ageMs > AVA_PROGRESS_FINISHED_TTL_MS) continue;
++    } else if (ageMs > AVA_PROGRESS_UNFINISHED_TTL_MS) {
++      continue;
++    }
++
++    jobs.push(job);
++  }
++
++  jobs.sort((left, right) => {
++    const rankDiff = jobSortRank(left) - jobSortRank(right);
++    if (rankDiff !== 0) return rankDiff;
++    if (right.updatedAtMs !== left.updatedAtMs) return right.updatedAtMs - left.updatedAtMs;
++    return left.id.localeCompare(right.id);
++  });
++
++  return { jobs, serverNowMs };
++});
+diff --git a/apps/server/src/observability/RpcInstrumentation.ts b/apps/server/src/observability/RpcInstrumentation.ts
+index 33e53f6400..3e4fa30790 100644
+--- a/apps/server/src/observability/RpcInstrumentation.ts
++++ b/apps/server/src/observability/RpcInstrumentation.ts
+@@ -209,6 +209,7 @@ const RPC_AGGREGATES = {
+   [WS_METHODS.workspaceLayoutCommands]: "workspace",
+   [WS_METHODS.workspaceApproveLayoutCommands]: "workspace",
+   [WS_METHODS.filesystemGetMetadata]: "workspace",
++  [WS_METHODS.avaProgressList]: "workspace",
+   [WS_METHODS.agentSessionsScan]: "workspace",
+   [WS_METHODS.agentSessionsImport]: "workspace",
+   [WS_METHODS.assetsCreateUrl]: "workspace",
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+index 645942fb81..4195097481 100644
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -122,6 +122,7 @@ import { RpcGroup, RpcSerialization, RpcServer } from "effect/rpc";
+ import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
+ import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
+ import * as ServerConfig from "./config.ts";
++import { listAvaProgressJobs } from "./avaProgress.ts";
+ import * as EnvironmentTheme from "./environmentTheme.ts";
+ import * as Keybindings from "./keybindings.ts";
+ import * as ExternalLauncher from "./process/externalLauncher.ts";
+@@ -3195,6 +3196,7 @@ export const layerWsRpc = (
+           ),
+         [WS_METHODS.shellOpenInEditor]: (input) => externalLauncher.launchEditor(input),
+         [WS_METHODS.filesystemGetMetadata]: (input) => workspaceFileSystem.getMetadata(input),
++        [WS_METHODS.avaProgressList]: (input) => listAvaProgressJobs(input),
+         [WS_METHODS.filesystemBrowse]: (input) =>
+           workspaceEntries.browse(input).pipe(
+             Effect.mapError(
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 6dee872353..11c3991ed1 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -217,6 +217,7 @@ import { GuestPendingMessages } from "./chat/GuestShareControls";
+ import { useDeviceState } from "~/state/device";
+ import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
+ import { ComposerContextPermissions } from "./ComposerContextPermissions";
++import { JobProgressBand } from "./chat/JobProgressBand";
+ import { LiveWorkingLine } from "./chat/LiveWorkingLine";
+ import { PinnedTaskList } from "./chat/PinnedTaskList";
+ import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
+@@ -3943,6 +3944,26 @@ export default function ChatView(props: ChatViewProps) {
+                                     </>
+                                   )
+                                 }
++                                aboveComposerSlot={
++                                  !isDraftHeroState &&
++                                  isServerThread &&
++                                  !activeProjectIsScratch &&
++                                  gitCwd !== null ? (
++                                    <JobProgressBand
++                                      key={`job-progress:${routeThreadKey}`}
++                                      environmentId={openInEnvironmentId}
++                                      projectCwd={gitCwd}
++                                      sessionIds={[
++                                        activeProviderThread?.nativeThreadRef?.nativeId ?? null,
++                                        activeProviderThread?.id ?? null,
++                                        activeThreadId,
++                                      ].filter(
++                                        (id): id is string =>
++                                          typeof id === "string" && id.length > 0,
++                                      )}
++                                    />
++                                  ) : null
++                                }
+                                 resumeCompactionTokens={resumeCompactionTokens}
+                                 keepFullHistory={keepFullHistory}
+                                 onToggleKeepFullHistory={toggleKeepFullHistoryStable}
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 10691db5dc..c9da6d95d1 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -415,6 +415,7 @@ export interface ChatComposerProps {
+   canSteer: boolean;
+   bannerItems: readonly ComposerBannerStackItem[];
+   pinnedShelf?: ReactNode;
++  aboveComposerSlot?: ReactNode;
+   resumeCompactionTokens: number | null;
+   keepFullHistory: boolean;
+   onToggleKeepFullHistory: () => void;
+@@ -3804,6 +3805,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       data-chat-composer-form="true"
+       {...threadContextDropTargetProps()}
+     >
++      {props.aboveComposerSlot}
+       <ComposerBanner.Dock>
+         <ComposerBanner.Column>
+           {props.pinnedShelf}
+diff --git a/apps/web/src/components/chat/JobProgressBand.browser.test.tsx b/apps/web/src/components/chat/JobProgressBand.browser.test.tsx
+new file mode 100644
+index 0000000000..6b771d987f
+--- /dev/null
++++ b/apps/web/src/components/chat/JobProgressBand.browser.test.tsx
+@@ -0,0 +1,139 @@
++import "~/index.css";
++import { createMemoryHistory } from "@tanstack/react-router";
++import { WS_METHODS, type AvaProgressListInput } from "@t3tools/contracts";
++import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
++import type * as Context from "effect/Context";
++import * as Effect from "effect/Effect";
++import { describe, expect, it, vi } from "vite-plus/test";
++import { page } from "vite-plus/test/browser";
++
++import { AppRoot } from "~/AppRoot";
++import "~/components/ChatView";
++import { __setClientSettingsForTests } from "~/hooks/useSettings";
++import { getRouter } from "~/router";
++import {
++  ENVIRONMENT_ID,
++  answerRpc,
++  installFakeEnvironment,
++  threadWithHistory,
++  type FakeDriver,
++} from "../../../test/fakeEnvironment";
++import { render } from "../../../test/render";
++
++vi.mock("../../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
++  const [actual, { fakeDriver }, Layer] = await Promise.all([
++    importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
++    import("../../../test/fakeEnvironment"),
++    import("effect/Layer"),
++  ]);
++  return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
++});
++
++describe("JobProgressBand in ChatView", () => {
++  it("renders nothing when no progress jobs match the project", async () => {
++    const thread = threadWithHistory("thread-idle", 2);
++    using _env = installFakeEnvironment([thread]);
++    using _rpc = answerRpc(WS_METHODS.avaProgressList, () =>
++      Effect.succeed({ jobs: [], serverNowMs: 1_800_000_000_000 }),
++    );
++    __setClientSettingsForTests({
++      ...DEFAULT_CLIENT_SETTINGS,
++      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
++    });
++
++    await page.viewport(1400, 900);
++    const router = getRouter(
++      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
++    );
++    await router.load();
++    await using _app = await render(<AppRoot router={router} />, { router: false });
++
++    await expect.element(page.getByRole("textbox")).toBeVisible();
++    await expect
++      .poll(() => document.querySelector("[data-job-progress-band]"))
++      .toBeNull();
++  });
++
++  it("renders segmented green progress bars, stale dimming, and folded live feeds above the composer", async () => {
++    const thread = threadWithHistory("thread-progress", 2);
++    using _env = installFakeEnvironment([thread]);
++    const nowMs = 1_800_000_000_000;
++    const seenInputs: AvaProgressListInput[] = [];
++    using _rpc = answerRpc(WS_METHODS.avaProgressList, (input: AvaProgressListInput) => {
++      seenInputs.push(input);
++      return Effect.succeed({
++        serverNowMs: nowMs,
++        jobs: [
++          {
++            id: "audit-done",
++            name: "Index build: docs_v2",
++            step: "finished (exit 0)",
++            done: 330,
++            total: 330,
++            startDone: 0,
++            startedSec: Math.floor((nowMs - 3_600_000) / 1000),
++            updatedAtMs: nowMs - 15_000,
++            live: false,
++            project: input.projectCwd,
++            session: null,
++          },
++          {
++            id: "stale-job",
++            name: "Feature backfill",
++            step: "chunk 14/80",
++            done: 14,
++            total: 80,
++            startDone: 0,
++            startedSec: Math.floor((nowMs - 1_800_000) / 1000),
++            updatedAtMs: nowMs - 12 * 60_000,
++            live: false,
++            project: input.projectCwd,
++            session: null,
++          },
++          {
++            id: "live-1",
++            name: "stream-watcher",
++            step: "1204 ticks",
++            done: 1204,
++            total: 0,
++            startDone: 0,
++            startedSec: Math.floor((nowMs - 600_000) / 1000),
++            updatedAtMs: nowMs - 2_000,
++            live: true,
++            project: input.projectCwd,
++            session: null,
++          },
++        ],
++      });
++    });
++    __setClientSettingsForTests({
++      ...DEFAULT_CLIENT_SETTINGS,
++      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
++    });
++
++    await page.viewport(1400, 900);
++    const router = getRouter(
++      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
++    );
++    await router.load();
++    await using _app = await render(<AppRoot router={router} />, { router: false });
++
++    await expect
++      .element(
++        page.getByText("100.0% · done · Index build: docs_v2 · finished (exit 0)"),
++      )
++      .toBeVisible();
++    await expect
++      .element(page.getByText("17.5% · no update 10m+ · Feature backfill · chunk 14/80"))
++      .toBeVisible();
++    await expect.element(page.getByText("stream-watcher (1204 ticks)")).toBeVisible();
++
++    expect(seenInputs.length).toBeGreaterThan(0);
++    expect(seenInputs[0]?.projectCwd).toBeTruthy();
++    expect(
++      document
++        .querySelector('[data-job-progress-row="stale-job"]')
++        ?.getAttribute("data-job-progress-stale"),
++    ).toBe("true");
++  });
++});
+diff --git a/apps/web/src/components/chat/JobProgressBand.logic.test.ts b/apps/web/src/components/chat/JobProgressBand.logic.test.ts
+new file mode 100644
+index 0000000000..3177f204a9
+--- /dev/null
++++ b/apps/web/src/components/chat/JobProgressBand.logic.test.ts
+@@ -0,0 +1,117 @@
++import type { AvaProgressJob } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++
++import {
++  JOB_PROGRESS_FINISHED_TTL_MS,
++  JOB_PROGRESS_STALE_MS,
++  JOB_PROGRESS_UNFINISHED_TTL_MS,
++  deriveJobProgressBarRow,
++  deriveJobProgressViewModel,
++  formatProgressDuration,
++} from "./JobProgressBand.logic";
++
++const NOW_MS = 1_800_000_000_000;
++
++function makeJob(overrides: Partial<AvaProgressJob> = {}): AvaProgressJob {
++  return {
++    id: "job-1",
++    name: "Index build: docs_v2",
++    step: "batch 42/330",
++    done: 42,
++    total: 330,
++    startDone: 0,
++    startedSec: Math.floor((NOW_MS - 684_000) / 1000),
++    updatedAtMs: NOW_MS - 5_000,
++    live: false,
++    project: "/home/dev/project-alpha",
++    session: null,
++    ...overrides,
++  };
++}
++
++describe("formatProgressDuration", () => {
++  it("formats seconds, minutes, and hours concisely", () => {
++    expect(formatProgressDuration(42)).toBe("42s");
++    expect(formatProgressDuration(260)).toBe("4m20s");
++    expect(formatProgressDuration(900)).toBe("15m");
++    expect(formatProgressDuration(4680)).toBe("1h18m");
++    expect(formatProgressDuration(7200)).toBe("2h");
++  });
++});
++
++describe("deriveJobProgressBarRow", () => {
++  it("formats a running job with percent, ETA, name, and step", () => {
++    const row = deriveJobProgressBarRow(makeJob(), NOW_MS);
++    expect(row.percentLabel).toBe("12.7%");
++    expect(row.filledSegments).toBe(1);
++    expect(row.finished).toBe(false);
++    expect(row.stale).toBe(false);
++    expect(row.statusLabel).toBe("1h18m left");
++    expect(row.summaryText).toBe("12.7% · 1h18m left · Index build: docs_v2 · batch 42/330");
++  });
++
++  it("marks finished jobs at 100.0% with 10 filled segments and done status", () => {
++    const row = deriveJobProgressBarRow(
++      makeJob({ done: 330, total: 330, step: "finished (exit 0)" }),
++      NOW_MS,
++    );
++    expect(row.percentLabel).toBe("100.0%");
++    expect(row.filledSegments).toBe(10);
++    expect(row.finished).toBe(true);
++    expect(row.stale).toBe(false);
++    expect(row.summaryText).toBe("100.0% · done · Index build: docs_v2 · finished (exit 0)");
++  });
++
++  it("dims unfinished jobs with no update for 10m+", () => {
++    const row = deriveJobProgressBarRow(
++      makeJob({ updatedAtMs: NOW_MS - JOB_PROGRESS_STALE_MS - 1_000 }),
++      NOW_MS,
++    );
++    expect(row.stale).toBe(true);
++    expect(row.statusLabel).toBe("no update 10m+");
++    expect(row.summaryText).toContain("no update 10m+");
++  });
++});
++
++describe("deriveJobProgressViewModel", () => {
++  it("filters expired jobs and folds live feeds into one compact line", () => {
++    const vm = deriveJobProgressViewModel(
++      [
++        makeJob({ id: "active" }),
++        makeJob({
++          id: "done-expired",
++          done: 10,
++          total: 10,
++          updatedAtMs: NOW_MS - JOB_PROGRESS_FINISHED_TTL_MS - 1_000,
++        }),
++        makeJob({
++          id: "unfinished-expired",
++          done: 2,
++          total: 10,
++          updatedAtMs: NOW_MS - JOB_PROGRESS_UNFINISHED_TTL_MS - 1_000,
++        }),
++        makeJob({
++          id: "live-1",
++          live: true,
++          name: "stream-watcher",
++          step: "1204 ticks",
++          done: 1204,
++          total: 0,
++        }),
++        makeJob({
++          id: "live-2",
++          live: true,
++          name: "metrics-feed",
++          step: "",
++          done: 88,
++          total: 0,
++        }),
++      ],
++      NOW_MS,
++    );
++
++    expect(vm.bars.map((bar) => bar.id)).toEqual(["active"]);
++    expect(vm.liveCount).toBe(2);
++    expect(vm.liveSummary).toBe("stream-watcher (1204 ticks) · metrics-feed (88)");
++  });
++});
+diff --git a/apps/web/src/components/chat/JobProgressBand.logic.ts b/apps/web/src/components/chat/JobProgressBand.logic.ts
+new file mode 100644
+index 0000000000..773e463392
+--- /dev/null
++++ b/apps/web/src/components/chat/JobProgressBand.logic.ts
+@@ -0,0 +1,134 @@
++import type { AvaProgressJob } from "@t3tools/contracts";
++
++export const JOB_PROGRESS_STALE_MS = 10 * 60 * 1000;
++export const JOB_PROGRESS_FINISHED_TTL_MS = 5 * 60 * 1000;
++export const JOB_PROGRESS_UNFINISHED_TTL_MS = 6 * 60 * 60 * 1000;
++export const JOB_PROGRESS_BAR_SEGMENTS = 10;
++
++export interface JobProgressBarRow {
++  readonly id: string;
++  readonly name: string;
++  readonly step: string;
++  readonly percent: number;
++  readonly percentLabel: string;
++  readonly filledSegments: number;
++  readonly finished: boolean;
++  readonly stale: boolean;
++  readonly statusLabel: string | null;
++  readonly summaryText: string;
++}
++
++export interface JobProgressViewModel {
++  readonly bars: readonly JobProgressBarRow[];
++  readonly liveSummary: string | null;
++  readonly liveCount: number;
++}
++
++export function formatProgressDuration(totalSeconds: number): string {
++  const seconds = Math.max(1, Math.round(totalSeconds));
++  if (seconds < 60) {
++    return `${seconds}s`;
++  }
++  const minutes = Math.floor(seconds / 60);
++  const remSeconds = seconds % 60;
++  if (minutes < 60) {
++    if (minutes < 10 && remSeconds > 0) {
++      return `${minutes}m${remSeconds}s`;
++    }
++    return `${minutes}m`;
++  }
++  const hours = Math.floor(minutes / 60);
++  const remMinutes = minutes % 60;
++  if (remMinutes === 0) {
++    return `${hours}h`;
++  }
++  return `${hours}h${remMinutes}m`;
++}
++
++export function deriveJobProgressBarRow(job: AvaProgressJob, nowMs: number): JobProgressBarRow {
++  const finished = !job.live && job.total > 0 && job.done >= job.total;
++  const rawPercent =
++    job.total > 0 ? Math.min(100, Math.max(0, (job.done / job.total) * 100)) : 0;
++  const percent = finished ? 100 : rawPercent;
++  const percentLabel = `${percent.toFixed(1)}%`;
++
++  let filledSegments = 0;
++  if (finished) {
++    filledSegments = JOB_PROGRESS_BAR_SEGMENTS;
++  } else if (percent > 0) {
++    filledSegments = Math.min(
++      JOB_PROGRESS_BAR_SEGMENTS,
++      Math.max(1, Math.round((percent / 100) * JOB_PROGRESS_BAR_SEGMENTS)),
++    );
++  }
++
++  const ageMs = Math.max(0, nowMs - job.updatedAtMs);
++  const stale = !finished && ageMs >= JOB_PROGRESS_STALE_MS;
++
++  let statusLabel: string | null = null;
++  if (finished) {
++    statusLabel = "done";
++  } else if (stale) {
++    statusLabel = "no update 10m+";
++  } else if (job.total > job.done && job.done > job.startDone) {
++    const elapsedSec = nowMs / 1000 - job.startedSec;
++    if (elapsedSec > 0) {
++      const rate = (job.done - job.startDone) / elapsedSec;
++      if (rate > 0) {
++        const remainingSec = (job.total - job.done) / rate;
++        if (Number.isFinite(remainingSec) && remainingSec > 0) {
++          statusLabel = `${formatProgressDuration(remainingSec)} left`;
++        }
++      }
++    }
++  }
++
++  const parts = [percentLabel, statusLabel, job.name, job.step].filter(
++    (part): part is string => typeof part === "string" && part.trim().length > 0,
++  );
++
++  return {
++    id: job.id,
++    name: job.name,
++    step: job.step,
++    percent,
++    percentLabel,
++    filledSegments,
++    finished,
++    stale,
++    statusLabel,
++    summaryText: parts.join(" · "),
++  };
++}
++
++export function deriveJobProgressViewModel(
++  jobs: ReadonlyArray<AvaProgressJob>,
++  nowMs: number,
++): JobProgressViewModel {
++  const bars: JobProgressBarRow[] = [];
++  const liveItems: string[] = [];
++
++  for (const job of jobs) {
++    const ageMs = Math.max(0, nowMs - job.updatedAtMs);
++    const finished = !job.live && job.total > 0 && job.done >= job.total;
++    if (finished) {
++      if (ageMs > JOB_PROGRESS_FINISHED_TTL_MS) continue;
++    } else if (ageMs > JOB_PROGRESS_UNFINISHED_TTL_MS) {
++      continue;
++    }
++
++    if (job.live) {
++      const detail = job.step || (job.done > 0 ? String(job.done) : "");
++      liveItems.push(detail ? `${job.name} (${detail})` : job.name);
++      continue;
++    }
++
++    bars.push(deriveJobProgressBarRow(job, nowMs));
++  }
++
++  return {
++    bars,
++    liveSummary: liveItems.length > 0 ? liveItems.join(" · ") : null,
++    liveCount: liveItems.length,
++  };
++}
+diff --git a/apps/web/src/components/chat/JobProgressBand.tsx b/apps/web/src/components/chat/JobProgressBand.tsx
+new file mode 100644
+index 0000000000..b331658225
+--- /dev/null
++++ b/apps/web/src/components/chat/JobProgressBand.tsx
+@@ -0,0 +1,154 @@
++import type { AvaProgressJob, EnvironmentId } from "@t3tools/contracts";
++import { useEffect, useState } from "react";
++
++import { cn } from "~/lib/utils";
++import { fetchAvaProgress } from "~/state/avaProgress";
++import {
++  JOB_PROGRESS_BAR_SEGMENTS,
++  deriveJobProgressViewModel,
++} from "./JobProgressBand.logic";
++
++const POLL_INTERVAL_MS = 3_000;
++const MAX_VISIBLE_BARS = 4;
++const SEGMENT_INDICES = Array.from({ length: JOB_PROGRESS_BAR_SEGMENTS }, (_, index) => index);
++
++interface PollSnapshot {
++  readonly scopeKey: string;
++  readonly jobs: ReadonlyArray<AvaProgressJob>;
++  readonly serverNowMs: number;
++}
++
++export interface JobProgressBandProps {
++  readonly environmentId: EnvironmentId;
++  readonly projectCwd: string;
++  readonly sessionIds: readonly string[];
++  readonly className?: string;
++}
++
++export function JobProgressBand(props: JobProgressBandProps) {
++  const { environmentId, projectCwd, sessionIds, className } = props;
++  const sessionKey = sessionIds.join("\u0000");
++  const scopeKey = `${environmentId}\u0000${projectCwd}\u0000${sessionKey}`;
++
++  const [snapshot, setSnapshot] = useState<PollSnapshot | null>(null);
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to server-side ~/.progress/*.json snapshots for the active project while visible
++  useEffect(() => {
++    let active = true;
++    const stableSessionIds = sessionKey.length > 0 ? sessionKey.split("\u0000") : [];
++
++    const poll = () => {
++      if (!active) return;
++      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
++        return;
++      }
++      void fetchAvaProgress(environmentId, {
++        projectCwd,
++        ...(stableSessionIds.length > 0 ? { sessionIds: stableSessionIds } : {}),
++      })
++        .then((result) => {
++          if (!active) return;
++          setSnapshot({
++            scopeKey,
++            jobs: result.jobs,
++            serverNowMs: result.serverNowMs,
++          });
++        })
++        .catch(() => {
++          // Silently ignore transient RPC errors or environments without progress files.
++        });
++    };
++
++    poll();
++    const intervalId = window.setInterval(poll, POLL_INTERVAL_MS);
++    const handleVisibilityChange = () => {
++      if (document.visibilityState === "visible") {
++        poll();
++      }
++    };
++    document.addEventListener("visibilitychange", handleVisibilityChange);
++
++    return () => {
++      active = false;
++      window.clearInterval(intervalId);
++      document.removeEventListener("visibilitychange", handleVisibilityChange);
++    };
++  }, [environmentId, projectCwd, scopeKey, sessionKey]);
++
++  if (snapshot === null || snapshot.scopeKey !== scopeKey || snapshot.jobs.length === 0) {
++    return null;
++  }
++
++  const viewModel = deriveJobProgressViewModel(snapshot.jobs, snapshot.serverNowMs);
++  if (viewModel.bars.length === 0 && viewModel.liveSummary === null) {
++    return null;
++  }
++
++  const visibleBars = viewModel.bars.slice(0, MAX_VISIBLE_BARS);
++  const hiddenBarCount = Math.max(0, viewModel.bars.length - visibleBars.length);
++
++  return (
++    <div
++      data-job-progress-band="true"
++      className={cn(
++        "mb-2 flex w-full flex-col gap-1.5 rounded-xl border border-border/50 bg-muted/65 px-3 py-2 text-xs text-muted-foreground dark:bg-muted/35",
++        className,
++      )}
++    >
++      {visibleBars.map((bar) => (
++        <div
++          key={bar.id}
++          data-job-progress-row={bar.id}
++          data-job-progress-stale={bar.stale ? "true" : undefined}
++          data-job-progress-finished={bar.finished ? "true" : undefined}
++          className={cn("flex min-w-0 items-center gap-2.5", bar.stale && "opacity-55")}
++        >
++          <span
++            role="progressbar"
++            aria-label={bar.summaryText}
++            aria-valuemin={0}
++            aria-valuemax={100}
++            aria-valuenow={Math.round(bar.percent)}
++            className="inline-flex shrink-0 items-center gap-px"
++          >
++            {SEGMENT_INDICES.map((segmentIndex) => (
++              <span
++                key={segmentIndex}
++                aria-hidden="true"
++                className={cn(
++                  "h-3 w-2.5 rounded-xs transition-colors",
++                  segmentIndex < bar.filledSegments
++                    ? bar.stale
++                      ? "bg-success/50"
++                      : "bg-success"
++                    : "bg-foreground/12",
++                )}
++              />
++            ))}
++          </span>
++          <span className="min-w-0 flex-1 truncate leading-snug text-foreground/75 tabular-nums">
++            {bar.summaryText}
++          </span>
++        </div>
++      ))}
++      {hiddenBarCount > 0 ? (
++        <div className="text-2xs text-muted-foreground/80 tabular-nums">
++          +{hiddenBarCount} more
++        </div>
++      ) : null}
++      {viewModel.liveSummary !== null ? (
++        <div
++          data-job-progress-live="true"
++          className="flex min-w-0 items-center gap-1.5 leading-snug text-muted-foreground"
++        >
++          <span
++            aria-hidden="true"
++            className="size-1.5 shrink-0 rounded-full bg-success"
++          />
++          <span className="shrink-0 font-medium text-foreground/75">live</span>
++          <span className="min-w-0 flex-1 truncate tabular-nums">{viewModel.liveSummary}</span>
++        </div>
++      ) : null}
++    </div>
++  );
++}
+diff --git a/apps/web/src/state/avaProgress.ts b/apps/web/src/state/avaProgress.ts
+new file mode 100644
+index 0000000000..9692e4d153
+--- /dev/null
++++ b/apps/web/src/state/avaProgress.ts
+@@ -0,0 +1,28 @@
++import {
++  type AvaProgressListInput,
++  type AvaProgressListResult,
++  type EnvironmentId,
++  WS_METHODS,
++} from "@t3tools/contracts";
++import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
++import { request } from "@t3tools/client-runtime/rpc";
++import * as Effect from "effect/Effect";
++import { AtomRegistry } from "effect/reactivity";
++
++import { connectionAtomRuntime } from "../connection/runtime";
++import { appAtomRegistry } from "../rpc/atomRegistry";
++
++export function fetchAvaProgress(
++  environmentId: EnvironmentId,
++  input: AvaProgressListInput,
++): Promise<AvaProgressListResult> {
++  const effect = Effect.gen(function* () {
++    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
++    return yield* registry.run(environmentId, request(WS_METHODS.avaProgressList, input));
++  });
++  return Effect.runPromise(
++    AtomRegistry.getResult(appAtomRegistry, connectionAtomRuntime).pipe(
++      Effect.flatMap((context) => Effect.provide(effect, context)),
++    ),
++  );
++}
+diff --git a/apps/web/test/fakeEnvironment.ts b/apps/web/test/fakeEnvironment.ts
+index ccd7ad1605..969553bbd4 100644
+--- a/apps/web/test/fakeEnvironment.ts
++++ b/apps/web/test/fakeEnvironment.ts
+@@ -554,6 +554,7 @@ const handlers: Record<string, (input: never) => unknown> = {
+     }),
+   [WS_METHODS.subscribeServerConfig]: () =>
+     subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
++  [WS_METHODS.avaProgressList]: () => Effect.succeed({ jobs: [], serverNowMs: Date.now() }),
+ };
+ 
+ // Unanswered calls stay pending, like a server that has not replied yet.
+diff --git a/packages/contracts/src/avaProgress.ts b/packages/contracts/src/avaProgress.ts
+new file mode 100644
+index 0000000000..54a329de04
+--- /dev/null
++++ b/packages/contracts/src/avaProgress.ts
+@@ -0,0 +1,29 @@
++import * as Schema from "effect/Schema";
++import { TrimmedNonEmptyString } from "./baseSchemas.ts";
++
++export const AvaProgressJob = Schema.Struct({
++  id: Schema.String,
++  name: Schema.String,
++  step: Schema.String,
++  done: Schema.Number,
++  total: Schema.Number,
++  startDone: Schema.Number,
++  startedSec: Schema.Number,
++  updatedAtMs: Schema.Number,
++  live: Schema.Boolean,
++  project: Schema.String,
++  session: Schema.NullOr(Schema.String),
++});
++export type AvaProgressJob = typeof AvaProgressJob.Type;
++
++export const AvaProgressListInput = Schema.Struct({
++  projectCwd: TrimmedNonEmptyString,
++  sessionIds: Schema.optional(Schema.Array(Schema.String)),
++});
++export type AvaProgressListInput = typeof AvaProgressListInput.Type;
++
++export const AvaProgressListResult = Schema.Struct({
++  jobs: Schema.Array(AvaProgressJob),
++  serverNowMs: Schema.Number,
++});
++export type AvaProgressListResult = typeof AvaProgressListResult.Type;
+diff --git a/packages/contracts/src/index.ts b/packages/contracts/src/index.ts
+index 58863aaebd..81bfac2ad7 100644
+--- a/packages/contracts/src/index.ts
++++ b/packages/contracts/src/index.ts
+@@ -78,3 +78,4 @@ export * from "./agentFeedback.ts";
+ export * from "./secretReference.ts";
+ export * from "./settingsSecretValue.ts";
+ export * from "./clientRpcPermissions.ts";
++export * from "./avaProgress.ts";
+diff --git a/packages/contracts/src/rpc.ts b/packages/contracts/src/rpc.ts
+index f99279b911..6888c2840c 100644
+--- a/packages/contracts/src/rpc.ts
++++ b/packages/contracts/src/rpc.ts
+@@ -100,6 +100,7 @@ import {
+   FilesystemBrowseResult,
+   FilesystemBrowseError,
+ } from "./filesystem.ts";
++import { AvaProgressListInput, AvaProgressListResult } from "./avaProgress.ts";
+ import {
+   WorkspaceFoldersError,
+   TaskFolder,
+@@ -512,6 +513,7 @@ export const WS_METHODS = {
+   workspaceLayoutCommands: "workspace.layoutCommands",
+   workspaceApproveLayoutCommands: "workspace.approveLayoutCommands",
+   filesystemGetMetadata: "filesystem.getMetadata",
++  avaProgressList: "ava.progressList",
+   agentSessionsScan: "agentSessions.scan",
+   agentSessionsImport: "agentSessions.import",
+   assetsCreateUrl: "assets.createUrl",
+@@ -1714,6 +1716,12 @@ const WsFilesystemGetMetadataRpc = Rpc.make(WS_METHODS.filesystemGetMetadata, {
+   error: EnvironmentAuthorizationError,
+ });
+ 
++const WsAvaProgressListRpc = Rpc.make(WS_METHODS.avaProgressList, {
++  payload: AvaProgressListInput,
++  success: AvaProgressListResult,
++  error: EnvironmentAuthorizationError,
++});
++
+ const WsFilesystemBrowseRpc = Rpc.make(WS_METHODS.filesystemBrowse, {
+   payload: FilesystemBrowseInput,
+   success: FilesystemBrowseResult,
+@@ -2669,6 +2677,7 @@ export const WsRpcGroup = RpcGroup.make(
+   WsWorkspaceLayoutCommandsRpc,
+   WsWorkspaceApproveLayoutCommandsRpc,
+   WsFilesystemGetMetadataRpc,
++  WsAvaProgressListRpc,
+   WsAgentSessionsScanRpc,
+   WsAgentSessionsImportRpc,
+   WsAssetsCreateUrlRpc,
+-- 
+2.43.0
+

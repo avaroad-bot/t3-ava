@@ -1,0 +1,106 @@
+From 94c97f579f0745b05b67e63ac8b9dfd69a6104bb Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:18 +0000
+Subject: [PATCH 23/33] t3-ava: pin imported active Claude sessions with
+
+---
+ .../src/project/AgentSessionImporter.test.ts  | 47 +++++++++++++++++++
+ .../src/project/AgentSessionImporter.ts       |  5 +-
+ 2 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/apps/server/src/project/AgentSessionImporter.test.ts b/apps/server/src/project/AgentSessionImporter.test.ts
+index 18c0946144..c2ff986773 100644
+--- a/apps/server/src/project/AgentSessionImporter.test.ts
++++ b/apps/server/src/project/AgentSessionImporter.test.ts
+@@ -240,6 +240,19 @@ const makeImporter = Effect.fn(function* (
+           realScan === undefined
+             ? Layer.mock(AgentSessionScanner.AgentSessionScanner)({
+                 recentThreads: () => Stream.fromIterable(candidates),
++                readClaudeSessionById: ({ sessionId }) => {
++                  const matched = candidates.find(
++                    (entry) =>
++                      entry._tag === "Importable" &&
++                      entry.source.provider === "claudeAgent" &&
++                      entry.source.providerSessionId === sessionId,
++                  );
++                  return Effect.succeed(
++                    matched && matched._tag === "Importable"
++                      ? { source: matched.source, thread: matched.thread }
++                      : null,
++                  );
++                },
+               })
+             : Layer.succeed(AgentSessionScanner.AgentSessionScanner, realScan.scanner),
+           Layer.mock(ProjectService.ProjectService)({
+@@ -280,6 +293,7 @@ const makeImporter = Effect.fn(function* (
+   return {
+     run: importer.importRecentAgentThreads({ projectId }),
+     importNativeHistory: importer.importNativeHistory,
++    importClaudeSession: importer.importClaudeSession,
+     published,
+   };
+ });
+@@ -1051,3 +1065,36 @@ it.effect("repeated imports reach linked-worktree sessions behind the scan budge
+     expect(oldest.worktreePath).toBe(worktree);
+   }).pipe(Effect.scoped, Effect.provide(Layer.merge(persistence, NodeServices.layer))),
+ );
++
++it.effect("importClaudeSession pins active imports with settledOverride active so auto-settle skips them", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const activeSessionId = "928e35e1-51ea-430b-9708-4edad65ed7c7";
++    const settledSessionId = "128e35e1-51ea-430b-9708-4edad65ed7c8";
++    const activeCandidate = candidate(CLAUDE_MODEL_SELECTION, activeSessionId, "claudeAgent");
++    const settledCandidate = candidate(CLAUDE_MODEL_SELECTION, settledSessionId, "claudeAgent");
++    const importer = yield* makeImporter([activeCandidate, settledCandidate]);
++
++    const activeResult = yield* importer.importClaudeSession({
++      projectId,
++      sessionId: activeSessionId,
++      title: "Alpha Ops",
++      settled: false,
++    });
++    expect(activeResult.alreadyImported).toBe(false);
++    const activeThread = yield* projections.getThread(activeResult.threadId);
++    expect(activeThread.settledOverride).toBe("active");
++    expect(activeThread.settledAt).toBeNull();
++    expect(activeThread.unsettledAt).not.toBeNull();
++
++    const settledResult = yield* importer.importClaudeSession({
++      projectId,
++      sessionId: settledSessionId,
++      settled: true,
++    });
++    const settledThread = yield* projections.getThread(settledResult.threadId);
++    expect(settledThread.settledOverride).toBe("settled");
++    expect(settledThread.settledAt).not.toBeNull();
++    expect(settledThread.unsettledAt).toBeNull();
++  }).pipe(Effect.scoped, Effect.provide(persistence)),
++);
+diff --git a/apps/server/src/project/AgentSessionImporter.ts b/apps/server/src/project/AgentSessionImporter.ts
+index f368dbf6de..ce95e2d985 100644
+--- a/apps/server/src/project/AgentSessionImporter.ts
++++ b/apps/server/src/project/AgentSessionImporter.ts
+@@ -687,6 +687,7 @@ const make = Effect.gen(function* () {
+     });
+     const createdAt = dateTime(thread.createdAt);
+     const updatedAt = dateTime(thread.updatedAt);
++    const now = yield* DateTime.now;
+     const settled = input.settled === true;
+     const appThread: OrchestrationV2AppThread = {
+       createdBy: "system",
+@@ -713,9 +714,9 @@ const make = Effect.gen(function* () {
+       createdAt,
+       updatedAt,
+       archivedAt: null,
+-      settledOverride: settled ? "settled" : null,
++      settledOverride: settled ? "settled" : "active",
+       settledAt: settled ? updatedAt : null,
+-      unsettledAt: null,
++      unsettledAt: settled ? null : now,
+       snoozedUntil: null,
+       snoozedAt: null,
+       pinnedAt: null,
+-- 
+2.43.0
+

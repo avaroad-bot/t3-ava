@@ -1,0 +1,907 @@
+From 593e4aea9a25b5728b47dbbd847453ff2706fc6e Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:16 +0000
+Subject: [PATCH 15/33] t3-ava: Plan usage limits popover on status strip and
+
+---
+ apps/web/src/components/ChatView.tsx          |   7 +
+ apps/web/src/components/chat/ChatComposer.tsx |   3 +
+ .../components/chat/ComposerStatusStrip.tsx   |  84 +------
+ ...omposerUsageLimitsPopover.browser.test.tsx | 139 ++++++++++
+ .../ComposerUsageLimitsPopover.logic.test.ts  | 120 +++++++++
+ .../chat/ComposerUsageLimitsPopover.logic.ts  | 162 ++++++++++++
+ .../chat/ComposerUsageLimitsPopover.tsx       | 238 ++++++++++++++++++
+ .../components/chat/TimelineAssistantRows.tsx |  11 +-
+ apps/web/src/components/ui/popover.tsx        |   2 +-
+ 9 files changed, 685 insertions(+), 81 deletions(-)
+ create mode 100644 apps/web/src/components/chat/ComposerUsageLimitsPopover.browser.test.tsx
+ create mode 100644 apps/web/src/components/chat/ComposerUsageLimitsPopover.logic.test.ts
+ create mode 100644 apps/web/src/components/chat/ComposerUsageLimitsPopover.logic.ts
+ create mode 100644 apps/web/src/components/chat/ComposerUsageLimitsPopover.tsx
+
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 11c3991ed1..678a7f2a69 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -4007,6 +4007,13 @@ export default function ChatView(props: ChatViewProps) {
+                                 gitCwd={gitCwd}
+                                 activeBranch={activeThreadBranch}
+                                 contextWindow={activeContextWindow}
++                                usageLimits={{
++                                  providerInstanceId: activeProviderInstanceId,
++                                  model: activeUsageModel,
++                                  providers: providerStatuses,
++                                  sources:
++                                    serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
++                                }}
+                                 onToggleContextDetails={toggleRightPanelStable}
+                                 pullRequestProjectId={
+                                   supportsPullRequests ? (activeProject?.id ?? null) : null
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index c9da6d95d1..431b3927e7 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -131,6 +131,7 @@ import {
+ import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+ import { ComposerBanner } from "./ComposerBanner";
+ import { ComposerStatusStrip } from "./ComposerStatusStrip";
++import type { PlanUsageInput } from "./ComposerUsageLimitsPopover.logic";
+ import { ComposerSurface } from "./ComposerSurface";
+ import { CollapsedComposerPromptPreview } from "./CollapsedComposerPromptPreview";
+ import { ComposerBannerStack, type ComposerBannerStackItem } from "./ComposerBannerStack";
+@@ -459,6 +460,7 @@ export interface ChatComposerProps {
+   gitCwd: string | null;
+   activeBranch?: string | null | undefined;
+   contextWindow?: ContextWindowSnapshot | null | undefined;
++  usageLimits?: PlanUsageInput | null | undefined;
+   onToggleContextDetails?: (() => void) | undefined;
+   pullRequestProjectId: ProjectId | null;
+   pullRequestRepository: string | null;
+@@ -4261,6 +4263,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+             hideBranch={props.permissionsShownInStrip}
+             workspaceCwd={gitCwd}
+             contextWindow={props.contextWindow ?? null}
++            usageLimits={props.usageLimits}
+             onToggleContextDetails={props.onToggleContextDetails}
+             controls={composerControls}
+             attachControls={attachExpandedComposerControls}
+diff --git a/apps/web/src/components/chat/ComposerStatusStrip.tsx b/apps/web/src/components/chat/ComposerStatusStrip.tsx
+index 28713171f3..b8d489cc8e 100644
+--- a/apps/web/src/components/chat/ComposerStatusStrip.tsx
++++ b/apps/web/src/components/chat/ComposerStatusStrip.tsx
+@@ -11,68 +11,21 @@ import {
+   formatShortWorkspacePath,
+   type ComposerContextTone,
+ } from "./ComposerStatusStrip.logic";
++import { ComposerUsageLimitsPopover } from "./ComposerUsageLimitsPopover";
++import type { PlanUsageInput } from "./ComposerUsageLimitsPopover.logic";
+ 
+ const CONTEXT_DOT_CLASS: Record<ComposerContextTone, string> = {
+-  ok: "bg-emerald-500",
+-  warning: "bg-amber-500",
++  ok: "bg-success",
++  warning: "bg-warning",
+   error: "bg-destructive",
+ };
+ 
+-const CONTEXT_RING_STROKE_CLASS: Record<ComposerContextTone, string> = {
+-  ok: "stroke-info",
+-  warning: "stroke-amber-500",
+-  error: "stroke-destructive",
+-};
+-
+-function ContextRing({
+-  percent,
+-  tone,
+-}: {
+-  readonly percent: number;
+-  readonly tone: ComposerContextTone;
+-}) {
+-  const radius = 5.5;
+-  const circumference = 2 * Math.PI * radius;
+-  const clamped = Math.max(0, Math.min(100, percent));
+-  const dashOffset = circumference * (1 - clamped / 100);
+-  return (
+-    <svg
+-      width="14"
+-      height="14"
+-      viewBox="0 0 14 14"
+-      className="shrink-0 -rotate-90"
+-      aria-hidden="true"
+-    >
+-      <circle
+-        cx="7"
+-        cy="7"
+-        r={radius}
+-        fill="none"
+-        strokeWidth="1.75"
+-        className="stroke-border"
+-      />
+-      {clamped > 0 ? (
+-        <circle
+-          cx="7"
+-          cy="7"
+-          r={radius}
+-          fill="none"
+-          strokeWidth="1.75"
+-          strokeLinecap="round"
+-          strokeDasharray={circumference}
+-          strokeDashoffset={dashOffset}
+-          className={CONTEXT_RING_STROKE_CLASS[tone]}
+-        />
+-      ) : null}
+-    </svg>
+-  );
+-}
+-
+ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+   branch,
+   hideBranch,
+   workspaceCwd,
+   contextWindow,
++  usageLimits,
+   onToggleContextDetails,
+   controls,
+   attachControls,
+@@ -82,6 +35,7 @@ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+   readonly hideBranch?: boolean;
+   readonly workspaceCwd: string | null;
+   readonly contextWindow: ContextWindowSnapshot | null;
++  readonly usageLimits?: PlanUsageInput | null | undefined;
+   readonly onToggleContextDetails?: (() => void) | undefined;
+   readonly controls: ReactNode;
+   readonly attachControls?: ((node: HTMLDivElement | null) => void) | undefined;
+@@ -188,31 +142,7 @@ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+         {controls}
+       </div>
+ 
+-      {contextIndicator ? (
+-        <Tooltip>
+-          <TooltipTrigger
+-            render={
+-              <button
+-                type="button"
+-                data-composer-status-ring="true"
+-                aria-label={gt("Context usage: {percent}%", {
+-                  percent: String(contextIndicator.percent),
+-                })}
+-                onClick={onToggleContextDetails}
+-                disabled={!canToggleContext}
+-                className={cn(
+-                  "inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-opacity",
+-                  canToggleContext &&
+-                    "cursor-pointer hover:opacity-80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+-                )}
+-              />
+-            }
+-          >
+-            <ContextRing percent={contextIndicator.percent} tone={contextIndicator.tone} />
+-          </TooltipTrigger>
+-          {contextTooltip ? <TooltipPopup side="top">{contextTooltip}</TooltipPopup> : null}
+-        </Tooltip>
+-      ) : null}
++      <ComposerUsageLimitsPopover usageLimits={usageLimits} contextWindow={contextWindow} />
+     </div>
+   );
+ });
+diff --git a/apps/web/src/components/chat/ComposerUsageLimitsPopover.browser.test.tsx b/apps/web/src/components/chat/ComposerUsageLimitsPopover.browser.test.tsx
+new file mode 100644
+index 0000000000..6c23283ce0
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerUsageLimitsPopover.browser.test.tsx
+@@ -0,0 +1,139 @@
++import "~/index.css";
++import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++import { page } from "vite-plus/test/browser";
++
++import { render } from "../../../test/render";
++import { ComposerUsageLimitsPopover } from "./ComposerUsageLimitsPopover";
++
++function makeProvider(
++  overrides: {
++    readonly instanceId?: ServerProvider["instanceId"];
++    readonly driver?: ServerProvider["driver"];
++    readonly displayName?: string;
++    readonly auth?: ServerProvider["auth"];
++    readonly usageLimits?: ServerProvider["usageLimits"];
++  } = {},
++): ServerProvider {
++  return {
++    instanceId: overrides.instanceId ?? ProviderInstanceId.make("claudeAgent"),
++    driver: overrides.driver ?? ProviderDriverKind.make("claudeAgent"),
++    ...(overrides.displayName !== undefined ? { displayName: overrides.displayName } : {}),
++    enabled: true,
++    installed: true,
++    version: "1.0.0",
++    status: "ready",
++    auth: overrides.auth ?? { status: "authenticated", label: "Ultra" },
++    checkedAt: "2026-11-28T01:59:00.000Z",
++    models: [],
++    slashCommands: [],
++    skills: [],
++    ...(overrides.usageLimits !== undefined ? { usageLimits: overrides.usageLimits } : {}),
++  };
++}
++
++describe("ComposerUsageLimitsPopover", () => {
++  it("opens a Claude-style Plan usage limits popover with provider windows and See all link", async () => {
++    const provider = makeProvider({
++      usageLimits: {
++        checkedAt: "2026-11-28T01:59:00.000Z",
++        windows: [
++          {
++            id: "weekly-all",
++            kind: "weekly",
++            label: "Weekly · all models",
++            usedPercent: 5,
++            resetsAt: "2026-12-03T16:00:00.000Z",
++          },
++          {
++            id: "weekly-opus",
++            kind: "weekly",
++            label: "Weekly · Opus",
++            usedPercent: 8,
++            resetsAt: "2026-12-03T16:00:00.000Z",
++          },
++        ],
++      },
++    });
++
++    await using _screen = await render(
++      <div className="flex h-80 items-end justify-end p-8">
++        <ComposerUsageLimitsPopover
++          usageLimits={{
++            providerInstanceId: provider.instanceId,
++            model: "claude-opus-4-6",
++            providers: [provider],
++            sources: [],
++          }}
++          contextWindow={null}
++        />
++      </div>,
++    );
++
++    const ringButton = page.getByRole("button", { name: "Plan usage limits (8% used)" });
++    await expect.element(ringButton).toBeVisible();
++    await ringButton.click();
++
++    await expect.element(page.getByText("Plan usage limits · Ultra")).toBeVisible();
++    await expect.element(page.getByText("Weekly · all models")).toBeVisible();
++    await expect.element(page.getByText("Weekly · Opus")).toBeVisible();
++    await expect.element(page.getByText("5%")).toBeVisible();
++    await expect.element(page.getByText("8%")).toBeVisible();
++    await expect.element(page.getByRole("link", { name: /See all/ })).toBeVisible();
++  });
++
++  it("shows a clean fallback and session context bar when a provider has no quota windows", async () => {
++    const provider = makeProvider({
++      instanceId: ProviderInstanceId.make("antigravity"),
++      driver: ProviderDriverKind.make("antigravity"),
++      displayName: "Antigravity",
++      auth: { status: "authenticated" },
++    });
++
++    await using _screen = await render(
++      <div className="flex h-80 items-end justify-end p-8">
++        <ComposerUsageLimitsPopover
++          usageLimits={{
++            providerInstanceId: provider.instanceId,
++            model: "gemini-4-neon",
++            providers: [provider],
++            sources: [],
++          }}
++          contextWindow={{
++            usedTokens: 46_000,
++            maxTokens: 200_000,
++            totalProcessedTokens: null,
++            inputTokens: null,
++            cachedInputTokens: null,
++            outputTokens: null,
++            reasoningOutputTokens: null,
++            lastUsedTokens: null,
++            lastInputTokens: null,
++            lastCachedInputTokens: null,
++            lastOutputTokens: null,
++            lastReasoningOutputTokens: null,
++            toolUses: null,
++            durationMs: null,
++            compactsAutomatically: null,
++            autoCompactThreshold: null,
++            cost: null,
++            remainingTokens: 154_000,
++            usedPercentage: 23,
++            remainingPercentage: 77,
++            updatedAt: "2026-11-28T01:59:00.000Z",
++          }}
++        />
++      </div>,
++    );
++
++    const ringButton = page.getByRole("button", { name: "Plan usage limits · context 23%" });
++    await expect.element(ringButton).toBeVisible();
++    await ringButton.click();
++
++    await expect.element(page.getByText("Plan usage limits · Antigravity")).toBeVisible();
++    await expect
++      .element(page.getByText("No plan usage limits reported for Antigravity."))
++      .toBeVisible();
++    await expect.element(page.getByText("Session context")).toBeVisible();
++  });
++});
+diff --git a/apps/web/src/components/chat/ComposerUsageLimitsPopover.logic.test.ts b/apps/web/src/components/chat/ComposerUsageLimitsPopover.logic.test.ts
+new file mode 100644
+index 0000000000..a13bb503e9
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerUsageLimitsPopover.logic.test.ts
+@@ -0,0 +1,120 @@
++import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++
++import { derivePlanUsageSummary, toneForUsedPercent } from "./ComposerUsageLimitsPopover.logic";
++
++const NOW = Date.parse("2026-11-28T02:00:00.000Z");
++
++function makeProvider(
++  overrides: {
++    readonly instanceId?: ServerProvider["instanceId"];
++    readonly driver?: ServerProvider["driver"];
++    readonly displayName?: string;
++    readonly auth?: ServerProvider["auth"];
++    readonly usageLimits?: ServerProvider["usageLimits"];
++  } = {},
++): ServerProvider {
++  return {
++    instanceId: overrides.instanceId ?? ProviderInstanceId.make("claudeAgent"),
++    driver: overrides.driver ?? ProviderDriverKind.make("claudeAgent"),
++    ...(overrides.displayName !== undefined ? { displayName: overrides.displayName } : {}),
++    enabled: true,
++    installed: true,
++    version: "1.0.0",
++    status: "ready",
++    auth: overrides.auth ?? { status: "authenticated", label: "Max" },
++    checkedAt: "2026-11-28T01:59:00.000Z",
++    models: [],
++    slashCommands: [],
++    skills: [],
++    ...(overrides.usageLimits !== undefined ? { usageLimits: overrides.usageLimits } : {}),
++  };
++}
++
++describe("derivePlanUsageSummary", () => {
++  it("extracts active provider plan windows and highest ring percentage", () => {
++    const provider = makeProvider({
++      usageLimits: {
++        checkedAt: "2026-11-28T01:59:00.000Z",
++        windows: [
++          {
++            id: "weekly-all",
++            kind: "weekly",
++            label: "Weekly · all models",
++            usedPercent: 5,
++            resetsAt: "2026-12-03T16:00:00.000Z",
++          },
++          {
++            id: "weekly-opus",
++            kind: "weekly",
++            label: "Weekly · Opus",
++            usedPercent: 84,
++            resetsAt: "2026-12-03T16:00:00.000Z",
++          },
++        ],
++      },
++    });
++
++    const summary = derivePlanUsageSummary(
++      {
++        providerInstanceId: provider.instanceId,
++        model: "claude-opus-4-6",
++        providers: [provider],
++        sources: [],
++      },
++      NOW,
++    );
++
++    expect(summary.plan).toBe("Max");
++    expect(summary.rows).toEqual([
++      {
++        id: "instance:weekly-all",
++        label: "Weekly · all models",
++        usedPercent: 5,
++        resetsAt: "2026-12-03T16:00:00.000Z",
++        tone: "ok",
++      },
++      {
++        id: "instance:weekly-opus",
++        label: "Weekly · Opus",
++        usedPercent: 84,
++        resetsAt: "2026-12-03T16:00:00.000Z",
++        tone: "warning",
++      },
++    ]);
++    expect(summary.ringPercent).toBe(84);
++    expect(summary.ringTone).toBe("warning");
++    expect(summary.notice).toBeNull();
++  });
++
++  it("handles providers without plan usage limits cleanly", () => {
++    const provider = makeProvider({
++      instanceId: ProviderInstanceId.make("antigravity"),
++      driver: ProviderDriverKind.make("antigravity"),
++      displayName: "Antigravity",
++      auth: { status: "authenticated" },
++    });
++
++    const summary = derivePlanUsageSummary(
++      {
++        providerInstanceId: provider.instanceId,
++        model: "gemini-4-neon",
++        providers: [provider],
++        sources: [],
++      },
++      NOW,
++    );
++
++    expect(summary.rows).toEqual([]);
++    expect(summary.ringPercent).toBeNull();
++    expect(summary.notice).toBeNull();
++    expect(summary.provider?.displayName).toBe("Antigravity");
++  });
++
++  it("classifies warning and error tones at 80% and 90%", () => {
++    expect(toneForUsedPercent(79)).toBe("ok");
++    expect(toneForUsedPercent(80)).toBe("warning");
++    expect(toneForUsedPercent(89)).toBe("warning");
++    expect(toneForUsedPercent(90)).toBe("error");
++  });
++});
+diff --git a/apps/web/src/components/chat/ComposerUsageLimitsPopover.logic.ts b/apps/web/src/components/chat/ComposerUsageLimitsPopover.logic.ts
+new file mode 100644
+index 0000000000..706eeb3747
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerUsageLimitsPopover.logic.ts
+@@ -0,0 +1,162 @@
++import type {
++  ProviderInstanceId,
++  ServerProvider,
++  ServerProviderResetCredits,
++  UsageLimitSourceSnapshots,
++} from "@t3tools/contracts";
++import { collectProviderUsageLimits } from "@t3tools/shared/usageLimits";
++import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
++
++import {
++  nextPoolReset,
++  resolveThreadDetailsLimits,
++  resolveThreadHttpQuotas,
++} from "./ThreadDetailsUsage.logic";
++
++export type PlanUsageTone = "ok" | "warning" | "error";
++
++export interface PlanUsageRow {
++  readonly id: string;
++  readonly label: string;
++  readonly usedPercent: number;
++  readonly resetsAt: string | null;
++  readonly tone: PlanUsageTone;
++}
++
++export interface PlanUsageSummary {
++  readonly provider: ServerProvider | null;
++  readonly plan: string | null;
++  readonly rows: readonly PlanUsageRow[];
++  readonly notice: string | null;
++  readonly resetCredits: ServerProviderResetCredits | null;
++  readonly externalUsageUrl: string | null;
++  readonly ringPercent: number | null;
++  readonly ringTone: PlanUsageTone;
++}
++
++export interface PlanUsageInput {
++  readonly providerInstanceId: ProviderInstanceId | null;
++  readonly model: string | null;
++  readonly providers: readonly ServerProvider[];
++  readonly sources: UsageLimitSourceSnapshots;
++}
++
++export function toneForUsedPercent(usedPercent: number): PlanUsageTone {
++  if (usedPercent >= 90) return "error";
++  if (usedPercent >= 80) return "warning";
++  return "ok";
++}
++
++function clampPercent(value: number): number {
++  if (!Number.isFinite(value)) return 0;
++  return Math.max(0, Math.min(100, Math.round(value)));
++}
++
++export function derivePlanUsageSummary(
++  input: PlanUsageInput | null | undefined,
++  now: number,
++): PlanUsageSummary {
++  if (!input || input.providerInstanceId === null) {
++    return {
++      provider: null,
++      plan: null,
++      rows: [],
++      notice: null,
++      resetCredits: null,
++      externalUsageUrl: null,
++      ringPercent: null,
++      ringTone: "ok",
++    };
++  }
++
++  const provider =
++    input.providers.find((entry) => entry.instanceId === input.providerInstanceId) ?? null;
++  const report = provider
++    ? collectProviderUsageLimits(
++        provider.instanceId,
++        input.providers,
++        input.sources,
++        now,
++        input.model,
++      )
++    : null;
++  const ownAccount = report?.accounts.find(
++    (entry) => entry.instanceId === input.providerInstanceId,
++  );
++  const plan = ownAccount?.plan?.trim() || provider?.auth.label?.trim() || null;
++
++  const resolved = resolveThreadDetailsLimits(
++    input.providerInstanceId,
++    input.model,
++    input.providers,
++    input.sources,
++    now,
++  );
++  const httpQuotas = resolveThreadHttpQuotas(input.providerInstanceId, input.sources);
++
++  const rows: PlanUsageRow[] = [];
++  let notice: string | null = null;
++  let resetCredits: ServerProviderResetCredits | null = null;
++  let externalUsageUrl: string | null = null;
++
++  if (resolved?.kind === "pool") {
++    for (const window of resolved.windows) {
++      const used = clampPercent(window.usedPercent);
++      const reset = nextPoolReset(window, now);
++      rows.push({
++        id: `pool:${window.id}`,
++        label: window.label,
++        usedPercent: used,
++        resetsAt: reset ? new Date(reset.at).toISOString() : null,
++        tone: toneForUsedPercent(used),
++      });
++    }
++  } else if (resolved?.kind === "instance") {
++    const resolvedNotice = limitsNotice(resolved.limits);
++    resetCredits = resolved.limits.resetCredits ?? null;
++    externalUsageUrl = resolved.limits.externalUsage?.url ?? null;
++    if (resolvedNotice && httpQuotas.length === 0) {
++      notice = resolvedNotice;
++    } else if (!resolvedNotice) {
++      for (const window of resolved.limits.windows) {
++        const used = clampPercent(window.usedPercent);
++        rows.push({
++          id: `instance:${window.id}`,
++          label: window.label,
++          usedPercent: used,
++          resetsAt: window.resetsAt ?? null,
++          tone: toneForUsedPercent(used),
++        });
++      }
++    }
++  }
++
++  for (const quota of httpQuotas) {
++    const used = clampPercent(quota.window.usedPercent);
++    rows.push({
++      id: `http:${quota.key}`,
++      label: quota.window.label,
++      usedPercent: used,
++      resetsAt: quota.window.resetsAt ?? null,
++      tone: toneForUsedPercent(used),
++    });
++  }
++
++  let ringPercent: number | null = null;
++  for (const row of rows) {
++    if (ringPercent === null || row.usedPercent > ringPercent) {
++      ringPercent = row.usedPercent;
++    }
++  }
++
++  return {
++    provider,
++    plan,
++    rows,
++    notice,
++    resetCredits,
++    externalUsageUrl,
++    ringPercent,
++    ringTone: ringPercent !== null ? toneForUsedPercent(ringPercent) : "ok",
++  };
++}
+diff --git a/apps/web/src/components/chat/ComposerUsageLimitsPopover.tsx b/apps/web/src/components/chat/ComposerUsageLimitsPopover.tsx
+new file mode 100644
+index 0000000000..3e2ae0d371
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerUsageLimitsPopover.tsx
+@@ -0,0 +1,238 @@
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
++import { Link } from "@tanstack/react-router";
++import { useGT, useMessages } from "gt-react";
++import { ArrowRightIcon } from "lucide-react";
++import { memo, useState } from "react";
++
++import { useNowMinute } from "../../hooks/useNowMinute";
++import { usePrimarySettings } from "../../hooks/useSettings";
++import { formatContextWindowTokens } from "../../lib/contextWindow";
++import { cn } from "../../lib/utils";
++import { formatUpcomingTimestamp } from "../../timestampFormat";
++import { providerClients } from "../settings/providerDriverMeta";
++import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
++import { deriveComposerContextIndicator } from "./ComposerStatusStrip.logic";
++import {
++  derivePlanUsageSummary,
++  type PlanUsageInput,
++  type PlanUsageTone,
++} from "./ComposerUsageLimitsPopover.logic";
++
++const RING_STROKE_CLASS: Record<PlanUsageTone, string> = {
++  ok: "stroke-info",
++  warning: "stroke-warning",
++  error: "stroke-destructive",
++};
++
++const BAR_FILL_CLASS: Record<PlanUsageTone, string> = {
++  ok: "bg-info",
++  warning: "bg-warning",
++  error: "bg-destructive",
++};
++
++function UsageRing({
++  percent,
++  tone,
++}: {
++  readonly percent: number | null;
++  readonly tone: PlanUsageTone;
++}) {
++  const radius = 5.5;
++  const circumference = 2 * Math.PI * radius;
++  const clamped = percent !== null ? Math.max(0, Math.min(100, percent)) : 0;
++  const dashOffset = circumference * (1 - clamped / 100);
++  return (
++    <svg
++      width="15"
++      height="15"
++      viewBox="0 0 14 14"
++      className="shrink-0 -rotate-90"
++      aria-hidden="true"
++    >
++      <circle
++        cx="7"
++        cy="7"
++        r={radius}
++        fill="none"
++        strokeWidth="1.75"
++        className="stroke-border"
++      />
++      {clamped > 0 ? (
++        <circle
++          cx="7"
++          cy="7"
++          r={radius}
++          fill="none"
++          strokeWidth="1.75"
++          strokeLinecap="round"
++          strokeDasharray={circumference}
++          strokeDashoffset={dashOffset}
++          className={RING_STROKE_CLASS[tone]}
++        />
++      ) : null}
++    </svg>
++  );
++}
++
++function ProgressTrack({
++  percent,
++  tone,
++}: {
++  readonly percent: number;
++  readonly tone: PlanUsageTone;
++}) {
++  const clamped = Math.max(0, Math.min(100, percent));
++  return (
++    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
++      {clamped > 0 ? (
++        <div
++          className={cn("h-full min-w-1.5 rounded-full transition-[width] duration-200", BAR_FILL_CLASS[tone])}
++          style={{ width: `${clamped}%` }}
++        />
++      ) : null}
++    </div>
++  );
++}
++
++export const ComposerUsageLimitsPopover = memo(function ComposerUsageLimitsPopover({
++  usageLimits,
++  contextWindow,
++}: {
++  readonly usageLimits: PlanUsageInput | null | undefined;
++  readonly contextWindow: ContextWindowSnapshot | null;
++}) {
++  const [open, setOpen] = useState(false);
++  const gt = useGT();
++  const messages = useMessages();
++  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
++  const nowMinute = useNowMinute();
++  const now = Date.parse(`${nowMinute}:00Z`);
++
++  const summary = derivePlanUsageSummary(usageLimits, now);
++  const contextIndicator = deriveComposerContextIndicator(contextWindow);
++
++  if (!summary.provider && !contextIndicator) {
++    return null;
++  }
++
++  const providerLabel = summary.provider
++    ? summary.provider.displayName?.trim() ||
++      providerClients.get(summary.provider.driver)?.label ||
++      String(summary.provider.driver)
++    : null;
++  const headerSuffix = summary.plan ?? providerLabel;
++
++  const ringPercent = summary.ringPercent ?? contextIndicator?.percent ?? null;
++  const ringTone: PlanUsageTone =
++    summary.ringPercent !== null
++      ? summary.ringTone
++      : (contextIndicator?.tone ?? "ok");
++
++  const ariaLabel =
++    summary.ringPercent !== null
++      ? gt("Plan usage limits ({percent}% used)", { percent: String(summary.ringPercent) })
++      : contextIndicator
++        ? gt("Plan usage limits · context {percent}%", {
++            percent: String(contextIndicator.percent),
++          })
++        : gt("Plan usage limits");
++
++  return (
++    <Popover open={open} onOpenChange={setOpen}>
++      <PopoverTrigger
++        render={
++          <button
++            type="button"
++            data-composer-status-ring="true"
++            aria-label={ariaLabel}
++            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
++          />
++        }
++      >
++        <UsageRing percent={ringPercent} tone={ringTone} />
++      </PopoverTrigger>
++      <PopoverPopup side="top" align="end" sideOffset={8} padding="none" width="md">
++        <div
++          data-usage-limits-popover="true"
++          className="flex flex-col gap-3.5 px-4 py-3.5 text-xs"
++        >
++          <div className="flex items-center justify-between gap-3">
++            <span className="truncate text-muted-foreground">
++              {headerSuffix
++                ? gt("Plan usage limits · {label}", { label: headerSuffix })
++                : gt("Plan usage limits")}
++            </span>
++            <Link
++              to="/usage"
++              onClick={() => setOpen(false)}
++              className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground transition-opacity hover:opacity-75"
++            >
++              <span>{gt("See all")}</span>
++              <ArrowRightIcon className="size-3.5" aria-hidden="true" />
++            </Link>
++          </div>
++
++          {summary.rows.length > 0 ? (
++            <div className="flex flex-col gap-3">
++              {summary.rows.map((row) => {
++                const resetsText = row.resetsAt
++                  ? formatUpcomingTimestamp(row.resetsAt, timestampFormat, now, undefined, messages)
++                  : "";
++                return (
++                  <div key={row.id} data-usage-limits-row={row.id} className="min-w-0">
++                    <div className="flex items-baseline justify-between gap-2">
++                      <span className="truncate text-foreground">{row.label}</span>
++                      <span className="flex shrink-0 items-baseline gap-2 text-muted-foreground tabular-nums">
++                        {resetsText ? (
++                          <span>{gt("Resets {time}", { time: resetsText })}</span>
++                        ) : null}
++                        <span>{`${row.usedPercent}%`}</span>
++                      </span>
++                    </div>
++                    <ProgressTrack percent={row.usedPercent} tone={row.tone} />
++                  </div>
++                );
++              })}
++            </div>
++          ) : (
++            <div className="flex flex-col gap-3">
++              <p className="text-xs text-muted-foreground">
++                {summary.notice ??
++                  (providerLabel
++                    ? gt("No plan usage limits reported for {provider}.", {
++                        provider: providerLabel,
++                      })
++                    : gt("No plan usage limits reported for this provider."))}
++              </p>
++              {contextIndicator ? (
++                <div className="min-w-0">
++                  <div className="flex items-baseline justify-between gap-2">
++                    <span className="truncate text-foreground">{gt("Session context")}</span>
++                    <span className="shrink-0 text-muted-foreground tabular-nums">
++                      {`${formatContextWindowTokens(contextIndicator.usedTokens)} / ${formatContextWindowTokens(contextIndicator.maxTokens)} · ${contextIndicator.percent}%`}
++                    </span>
++                  </div>
++                  <ProgressTrack
++                    percent={contextIndicator.percent}
++                    tone={contextIndicator.tone}
++                  />
++                </div>
++              ) : null}
++            </div>
++          )}
++
++          {summary.resetCredits && summary.resetCredits.availableCount > 0 ? (
++            <div className="flex items-baseline justify-between gap-2 border-t border-border/60 pt-2.5 text-xs text-muted-foreground">
++              <span className="text-foreground">{gt("Reset credits")}</span>
++              <span className="tabular-nums">
++                {gt("{count} available", {
++                  count: String(summary.resetCredits.availableCount),
++                })}
++              </span>
++            </div>
++          ) : null}
++        </div>
++      </PopoverPopup>
++    </Popover>
++  );
++});
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index cf3796d786..4b9d9c3753 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -164,9 +164,14 @@ function AssistantForkButton({
+         />
+       }
+       label={
+-        <>
+-          <T>Fork from this response</T>
+-        </>
++        <div className="flex max-w-56 flex-col gap-0.5 py-0.5">
++          <span className="font-medium text-foreground">
++            <T>Fork from here</T>
++          </span>
++          <span className="text-muted-foreground">
++            <T>Starts a new session from this point. This one stays as it is.</T>
++          </span>
++        </div>
+       }
+     >
+       <GitForkIcon className={cn("size-3", busy && "animate-pulse")} />
+diff --git a/apps/web/src/components/ui/popover.tsx b/apps/web/src/components/ui/popover.tsx
+index 0d59859d93..326e4a2c17 100644
+--- a/apps/web/src/components/ui/popover.tsx
++++ b/apps/web/src/components/ui/popover.tsx
+@@ -92,7 +92,7 @@ function PopoverPopup({
+       >
+         <PopoverPrimitive.Popup
+           className={cn(
+-            "relative flex h-(--popup-height,auto) w-(--popup-width,auto) origin-(--transform-origin) rounded-lg text-popover-foreground outline-none transition-[width,height,scale,opacity] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] has-data-[slot=calendar]:rounded-xl has-data-[slot=calendar]:before:rounded-[calc(var(--radius-xl)-1px)] has-data-[citation-comment-editor=true]:rounded-2xl has-data-[citation-comment-editor=true]:before:rounded-[calc(var(--radius-2xl)-1px)] data-ending-style:scale-98 data-starting-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0 dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
++            "relative flex h-(--popup-height,auto) w-(--popup-width,auto) origin-(--transform-origin) rounded-lg text-popover-foreground outline-none transition-[width,height,scale,opacity] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] has-data-[slot=calendar]:rounded-xl has-data-[slot=calendar]:before:rounded-[calc(var(--radius-xl)-1px)] has-data-[citation-comment-editor=true]:rounded-2xl has-data-[citation-comment-editor=true]:before:rounded-[calc(var(--radius-2xl)-1px)] has-data-[usage-limits-popover=true]:rounded-2xl has-data-[usage-limits-popover=true]:before:rounded-[calc(var(--radius-2xl)-1px)] data-ending-style:scale-98 data-starting-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0 dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
+             variant !== "panel" && "dropdown-glass",
+             // Without it, Chromium re-snaps text after the scale-in at fractional zoom, so hovered rows jump a pixel.
+             "will-change-[scale]",
+-- 
+2.43.0
+

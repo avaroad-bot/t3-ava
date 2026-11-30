@@ -1,0 +1,803 @@
+From 7d5480595c28aa0cdb057768a2262cb25601d2fc Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:17 +0000
+Subject: [PATCH 19/33] t3-ava: server-synced sidebar layout and
+
+---
+ apps/server/src/mcp/McpHttpServer.ts          |   4 +-
+ .../src/mcp/toolkits/ava/handlers.test.ts     | 180 +++++++++++++++++
+ apps/server/src/mcp/toolkits/ava/handlers.ts  |  70 ++++++-
+ apps/server/src/mcp/toolkits/ava/tools.ts     |  42 +++-
+ apps/web/src/appInit.tsx                      |   2 +
+ .../web/src/hooks/useAvaSidebarLayout.test.ts |  70 +++++++
+ apps/web/src/hooks/useAvaSidebarLayout.ts     | 181 ++++++++++++++++++
+ apps/web/src/hooks/useSettings.ts             |   2 +-
+ apps/web/src/uiStateStore.ts                  |  16 ++
+ packages/contracts/src/settings.ts            |  33 +++-
+ packages/shared/src/t3McpToolPresentation.ts  |   4 +
+ 11 files changed, 598 insertions(+), 6 deletions(-)
+ create mode 100644 apps/server/src/mcp/toolkits/ava/handlers.test.ts
+ create mode 100644 apps/web/src/hooks/useAvaSidebarLayout.test.ts
+ create mode 100644 apps/web/src/hooks/useAvaSidebarLayout.ts
+
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index c778c7f6e7..36d0274b5b 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -1674,7 +1674,9 @@ export const layerMilestoneEvents = Layer.effectDiscard(
+   Layer.provide(layerWebhookTransport),
+ );
+ 
+-const layerAvaToolkit = toolkitRegistration(AvaToolkit, AvaHandlers.layer);
++const layerAvaToolkit = toolkitRegistration(AvaToolkit, AvaHandlers.layer).pipe(
++  Layer.provide(ThreadCommandExecutor.layer),
++);
+ 
+ export const layer = layerMcpTransport(
+   Layer.mergeAll(layerTools, layerToolSearch, layerAvaToolkit, layerMilestoneEvents),
+diff --git a/apps/server/src/mcp/toolkits/ava/handlers.test.ts b/apps/server/src/mcp/toolkits/ava/handlers.test.ts
+new file mode 100644
+index 0000000000..7e43efec3a
+--- /dev/null
++++ b/apps/server/src/mcp/toolkits/ava/handlers.test.ts
+@@ -0,0 +1,180 @@
++import { expect, it } from "@effect/vitest";
++import {
++  DEFAULT_SERVER_SETTINGS,
++  EnvironmentId,
++  ProjectId,
++  ProviderInstanceId,
++  ThreadId,
++  type ServerSettings,
++} from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Ref from "effect/Ref";
++import * as Stream from "effect/Stream";
++
++import * as Environment from "../../../environment/ServerEnvironment.ts";
++import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
++import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
++import * as AgentSessionImporter from "../../../project/AgentSessionImporter.ts";
++import * as ProjectService from "../../../project/ProjectService.ts";
++import * as Settings from "../../../serverSettings.ts";
++import * as McpInvocationContext from "../../McpInvocationContext.ts";
++import * as McpToolAccess from "../../McpToolAccess.ts";
++import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
++import * as AvaHandlers from "./handlers.ts";
++import { AvaToolkit } from "./tools.ts";
++
++const environmentId = EnvironmentId.make("environment:ava-test");
++const threadId = ThreadId.make("thread:ava-ops");
++const projectId = ProjectId.make("project:alpha");
++
++function makeDeps(settingsRef: Ref.Ref<ServerSettings>) {
++  return Layer.mergeAll(
++    ThreadCommandExecutor.layer,
++    Layer.succeed(McpInvocationContext.McpInvocationContext, {
++      environmentId,
++      requestNamespace: "provider:ava-test",
++      thread: {
++        threadId,
++        providerSessionId: "provider:ava-test",
++        providerInstanceId: ProviderInstanceId.make("codex"),
++      },
++      client: undefined,
++      capabilities: new Set(["orchestration" as const]),
++      issuedAt: 0,
++    }),
++    Layer.mock(ThreadManagement.ThreadManagementService)({
++      getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
++    }),
++    Layer.mock(Environment.ServerEnvironment)({
++      getDescriptor: Effect.succeed({
++        environmentId,
++        label: "aws-ava",
++        platform: { os: "linux", arch: "x64" },
++        serverVersion: "0.1.13",
++        capabilities: { repositoryIdentity: false },
++      }),
++    }),
++    Layer.mock(Settings.ServerSettingsService)({
++      getSettings: Ref.get(settingsRef),
++      updateSettings: (patch) =>
++        Ref.updateAndGet(settingsRef, (current) => ({
++          ...current,
++          ...(patch.avaSidebarLayout !== undefined
++            ? { avaSidebarLayout: patch.avaSidebarLayout }
++            : {}),
++          ...(patch.avaSidebarLayoutSetAt !== undefined
++            ? { avaSidebarLayoutSetAt: patch.avaSidebarLayoutSetAt }
++            : {}),
++        })),
++    }),
++    Layer.mock(ProjectService.ProjectService)({
++      listShells: () =>
++        Effect.succeed([
++          {
++            id: projectId,
++            title: "Alpha",
++            workspaceRoot: "/home/dev/alpha-ops",
++            repositoryIdentity: null,
++            faviconPath: null,
++            projectIcon: null,
++            defaultModelSelection: null,
++            defaultThreadEnvMode: null,
++            autoPull: false,
++            scripts: [],
++            trackedFolders: [],
++            pinnedAt: null,
++            archivedAt: null,
++            createdAt: "2026-11-28T00:00:00.000Z",
++            updatedAt: "2026-11-28T00:00:00.000Z",
++          },
++        ]),
++    }),
++    Layer.mock(AgentSessionImporter.AgentSessionImporter)({
++      importClaudeSession: (input) =>
++        Effect.succeed({
++          threadId: ThreadId.make(`import:claudeAgent:${input.sessionId}`),
++          projectId: input.projectId,
++          title: input.title ?? "Alpha Ops",
++          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
++          sessionId: input.sessionId,
++          alreadyImported: false,
++          messageCount: 12,
++          omittedMessageCount: 0,
++        }),
++    }),
++  );
++}
++
++it.effect("imports a targeted Claude session and returns its verbatim thread link", () =>
++  Effect.gen(function* () {
++    const settingsRef = yield* Ref.make<ServerSettings>(DEFAULT_SERVER_SETTINGS);
++    const deps = makeDeps(settingsRef);
++    const result = yield* Effect.gen(function* () {
++      const toolkit = yield* AvaToolkit;
++      const chunks = yield* toolkit
++        .handle("t3_claude_session_import", {
++          projectId,
++          sessionId: "928e35e1-51ea-430b-9708-4edad65ed7c7",
++          title: "Alpha Ops",
++        })
++        .pipe(Stream.unwrap, Stream.runCollect);
++      return chunks.at(-1)?.result;
++    }).pipe(
++      Effect.provide(
++        McpToolAccess.HandlersLayer.layer(AvaHandlers.layer).pipe(Layer.provideMerge(deps)),
++      ),
++    );
++    expect(result).toMatchObject({
++      threadId: "import:claudeAgent:928e35e1-51ea-430b-9708-4edad65ed7c7",
++      projectId,
++      title: "Alpha Ops",
++      alreadyImported: false,
++      messageCount: 12,
++    });
++  }),
++);
++
++it.effect("reads and updates the server-synced sidebar layout", () =>
++  Effect.gen(function* () {
++    const settingsRef = yield* Ref.make<ServerSettings>(DEFAULT_SERVER_SETTINGS);
++    const deps = makeDeps(settingsRef);
++    const results = yield* Effect.gen(function* () {
++      const toolkit = yield* AvaToolkit;
++      const before = yield* toolkit
++        .handle("t3_sidebar_layout", { action: "read" })
++        .pipe(Stream.unwrap, Stream.runCollect);
++      const after = yield* toolkit
++        .handle("t3_sidebar_layout", {
++          action: "set",
++          boringSidebarEnabled: true,
++          sidebarProjectSortOrder: "manual",
++          sections: [
++            {
++              name: "Alpha",
++              projectIds: [projectId],
++              workspaceRoots: ["/home/dev/alpha-ops"],
++            },
++          ],
++        })
++        .pipe(Stream.unwrap, Stream.runCollect);
++      return { before: before.at(-1)?.result, after: after.at(-1)?.result };
++    }).pipe(
++      Effect.provide(
++        McpToolAccess.HandlersLayer.layer(AvaHandlers.layer).pipe(Layer.provideMerge(deps)),
++      ),
++    );
++
++    expect(results.before).toMatchObject({
++      layout: null,
++      setAt: "",
++    });
++    expect(results.after).toMatchObject({
++      layout: {
++        boringSidebarEnabled: true,
++        sidebarProjectSortOrder: "manual",
++        sections: [{ name: "Alpha", projectIds: [projectId] }],
++      },
++    });
++  }),
++);
+diff --git a/apps/server/src/mcp/toolkits/ava/handlers.ts b/apps/server/src/mcp/toolkits/ava/handlers.ts
+index 3a96a9755b..2aed37df0a 100644
+--- a/apps/server/src/mcp/toolkits/ava/handlers.ts
++++ b/apps/server/src/mcp/toolkits/ava/handlers.ts
+@@ -1,12 +1,29 @@
+-import { OrchestratorMcpFailure } from "@t3tools/contracts";
++import { OrchestratorMcpFailure, type AvaSidebarLayout } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
+ import * as Effect from "effect/Effect";
+ import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
++import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
+ import * as AgentSessionImporter from "../../../project/AgentSessionImporter.ts";
++import * as ProjectService from "../../../project/ProjectService.ts";
++import * as ServerSettings from "../../../serverSettings.ts";
+ import * as McpInvocationContext from "../../McpInvocationContext.ts";
+ import * as McpToolAccess from "../../McpToolAccess.ts";
+-import { readCaller } from "../../threadAccess.ts";
++import { readCaller, unavailable } from "../../threadAccess.ts";
+ import { AvaToolkit } from "./tools.ts";
+ 
++const readProjectSummaries = Effect.gen(function* () {
++  const projectService = yield* ProjectService.ProjectService;
++  const projects = yield* projectService.listShells().pipe(Effect.mapError(unavailable));
++  return projects
++    .filter((project) => (project.archivedAt ?? null) === null)
++    .map((project) => ({
++      id: project.id,
++      title: project.title,
++      workspaceRoot: project.workspaceRoot,
++      pinnedAt: project.pinnedAt ?? null,
++    }));
++});
++
+ export const layer = McpToolAccess.toLayer(AvaToolkit, {
+   t3_claude_session_import: McpToolAccess.writesEnvironment((input, check) =>
+     Effect.gen(function* () {
+@@ -50,4 +67,53 @@ export const layer = McpToolAccess.toLayer(AvaToolkit, {
+       };
+     }),
+   ),
++  t3_sidebar_layout: McpToolAccess.writesEnvironment((input, check) =>
++    Effect.gen(function* () {
++      const scope = yield* McpInvocationContext.McpInvocationContext;
++      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
++      const run = Effect.gen(function* () {
++        yield* check;
++        const context = yield* readCaller();
++        const environment = yield* ServerEnvironment.ServerEnvironment;
++        const descriptor = yield* environment.getDescriptor;
++        if (descriptor.environmentId !== context.scope.environmentId) {
++          return yield* new OrchestratorMcpFailure({
++            code: "capability_denied",
++            message: "This credential belongs to another environment.",
++          });
++        }
++        const settingsService = yield* ServerSettings.ServerSettingsService;
++        if (input.action === "read") {
++          const current = yield* settingsService.getSettings.pipe(Effect.mapError(unavailable));
++          return {
++            layout: current.avaSidebarLayout,
++            setAt: current.avaSidebarLayoutSetAt,
++            projects: yield* readProjectSummaries,
++          };
++        }
++        const now = DateTime.formatIso(yield* DateTime.now);
++        const nextLayout: AvaSidebarLayout = {
++          sections: input.sections ?? [],
++          ...(input.boringSidebarEnabled !== undefined
++            ? { boringSidebarEnabled: input.boringSidebarEnabled }
++            : {}),
++          ...(input.sidebarProjectSortOrder !== undefined
++            ? { sidebarProjectSortOrder: input.sidebarProjectSortOrder }
++            : {}),
++        };
++        const updated = yield* settingsService
++          .updateSettings({
++            avaSidebarLayout: nextLayout,
++            avaSidebarLayoutSetAt: now,
++          })
++          .pipe(Effect.mapError(unavailable));
++        return {
++          layout: updated.avaSidebarLayout,
++          setAt: updated.avaSidebarLayoutSetAt,
++          projects: yield* readProjectSummaries,
++        };
++      });
++      return yield* scope.thread === undefined ? run : executor.withLock(scope.thread.threadId, run);
++    }),
++  ),
+ });
+diff --git a/apps/server/src/mcp/toolkits/ava/tools.ts b/apps/server/src/mcp/toolkits/ava/tools.ts
+index 9f4ca58ef6..18c194e0ca 100644
+--- a/apps/server/src/mcp/toolkits/ava/tools.ts
++++ b/apps/server/src/mcp/toolkits/ava/tools.ts
+@@ -1,4 +1,6 @@
+ import {
++  AvaSidebarLayout,
++  AvaSidebarSection,
+   ModelSelection,
+   NonNegativeInt,
+   OrchestratorMcpEnvironmentTarget,
+@@ -6,14 +8,18 @@ import {
+   ProjectId,
+   ProviderInstanceId,
+   RuntimeMode,
++  SidebarProjectSortOrder,
+   ThreadId,
+   TrimmedNonEmptyString,
+ } from "@t3tools/contracts";
+ import * as Schema from "effect/Schema";
+ import { Tool, Toolkit } from "effect/ai";
+ import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
++import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
+ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+ import * as AgentSessionImporter from "../../../project/AgentSessionImporter.ts";
++import * as ProjectService from "../../../project/ProjectService.ts";
++import * as ServerSettings from "../../../serverSettings.ts";
+ import * as McpInvocationContext from "../../McpInvocationContext.ts";
+ 
+ const ClaudeSessionImportTool = Tool.make("t3_claude_session_import", {
+@@ -50,4 +56,38 @@ const ClaudeSessionImportTool = Tool.make("t3_claude_session_import", {
+   ],
+ }).annotate(Tool.Destructive, true);
+ 
+-export const AvaToolkit = Toolkit.make(ClaudeSessionImportTool);
++const SidebarLayoutProjectSummary = Schema.Struct({
++  id: ProjectId,
++  title: Schema.String,
++  workspaceRoot: Schema.String,
++  pinnedAt: Schema.NullOr(Schema.String),
++});
++
++const SidebarLayoutTool = Tool.make("t3_sidebar_layout", {
++  description:
++    "Read or set the server-synced T3 Ava sidebar layout (`sections` in display order, grouping projects by `projectIds` or `workspaceRoots`, plus optional `boringSidebarEnabled` and `sidebarProjectSortOrder`). Clients apply each update once per timestamp.",
++  parameters: Schema.Struct({
++    environmentId: OrchestratorMcpEnvironmentTarget,
++    action: Schema.Literals(["read", "set"]),
++    sections: Schema.optional(Schema.Array(AvaSidebarSection)),
++    boringSidebarEnabled: Schema.optional(Schema.Boolean),
++    sidebarProjectSortOrder: Schema.optional(SidebarProjectSortOrder),
++  }),
++  success: Schema.Struct({
++    layout: Schema.NullOr(AvaSidebarLayout),
++    setAt: Schema.String,
++    projects: Schema.Array(SidebarLayoutProjectSummary),
++  }),
++  failure: OrchestratorMcpFailure,
++  failureMode: "return" as const,
++  dependencies: [
++    McpInvocationContext.McpInvocationContext,
++    ThreadManagementService.ThreadManagementService,
++    ThreadCommandExecutor.ThreadCommandExecutor,
++    ServerEnvironment.ServerEnvironment,
++    ServerSettings.ServerSettingsService,
++    ProjectService.ProjectService,
++  ],
++}).annotate(Tool.Destructive, true);
++
++export const AvaToolkit = Toolkit.make(ClaudeSessionImportTool, SidebarLayoutTool);
+diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
+index df7cd77df4..d2d36af311 100644
+--- a/apps/web/src/appInit.tsx
++++ b/apps/web/src/appInit.tsx
+@@ -37,6 +37,7 @@ import {
+   useComposerDraftStore,
+ } from "./composerDraftStore";
+ import { startDefaultThemeAdoption } from "./hooks/useDefaultTheme";
++import { startAvaSidebarLayoutAdoption } from "./hooks/useAvaSidebarLayout";
+ import { startEnvironmentThemeRepaint } from "./hooks/useEnvironmentTheme";
+ import { startThemeBackground } from "./themeBackground";
+ import { readLocalStorageValue, subscribeLocalStorageKey } from "./hooks/useLocalStorage";
+@@ -285,6 +286,7 @@ export function startAppServices(): AppRouter {
+   startThemeBackground();
+   startBrowserChromeThemeSync(router);
+   startDefaultThemeAdoption();
++  startAvaSidebarLayoutAdoption();
+   startModelPreferencesMigration();
+   startAgentOpenedPreviews();
+   if (isElectron) startElectronBrowserHost();
+diff --git a/apps/web/src/hooks/useAvaSidebarLayout.test.ts b/apps/web/src/hooks/useAvaSidebarLayout.test.ts
+new file mode 100644
+index 0000000000..33316542a9
+--- /dev/null
++++ b/apps/web/src/hooks/useAvaSidebarLayout.test.ts
+@@ -0,0 +1,70 @@
++import { EnvironmentId, ProjectId, type AvaSidebarLayout } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++import { resolveAvaSidebarLayout } from "./useAvaSidebarLayout";
++
++const awsEnv = EnvironmentId.make("aws-ava");
++const macEnv = EnvironmentId.make("laptop");
++
++describe("resolveAvaSidebarLayout", () => {
++  it("groups projects into ordered sections, preserves other environments, and clears stale section overrides", () => {
++    const projects = [
++      { environmentId: awsEnv, id: ProjectId.make("p-alpha"), workspaceRoot: "/home/dev/alpha-app" },
++      {
++        environmentId: awsEnv,
++        id: ProjectId.make("p-beta"),
++        workspaceRoot: "/home/dev/beta-app",
++      },
++      { environmentId: awsEnv, id: ProjectId.make("p-ctrl"), workspaceRoot: "/home/dev/.t3/projects/demo-int" },
++      { environmentId: awsEnv, id: ProjectId.make("p-extra"), workspaceRoot: "/home/dev/extra" },
++      { environmentId: macEnv, id: ProjectId.make("p-mac"), workspaceRoot: "/Users/me/mac-proj" },
++    ];
++
++    const layout: AvaSidebarLayout = {
++      sections: [
++        { name: "Primary", projectIds: [ProjectId.make("p-ctrl")], workspaceRoots: [] },
++        {
++          name: "Backend Apps",
++          projectIds: [],
++          workspaceRoots: ["/home/dev/alpha-app", "/home/dev/beta-app/"],
++        },
++      ],
++      boringSidebarEnabled: true,
++      sidebarProjectSortOrder: "manual",
++    };
++
++    const resolved = resolveAvaSidebarLayout({
++      environmentId: awsEnv,
++      layout,
++      projects,
++      currentOverrides: {
++        "remote-box:/home/dev/extra": "section:Old Group",
++        "remote-box:/home/dev/alpha-app": "separate",
++        "laptop:/Users/me/mac-proj": "section:Local Mac",
++      },
++      currentProjectOrder: [
++        "laptop:/Users/me/mac-proj",
++        "remote-box:/home/dev/extra",
++        "remote-box:/home/dev/alpha-app",
++      ],
++    });
++
++    expect(resolved.matchedProjectCount).toBe(3);
++    expect(resolved.clientSettingsPatch).toEqual({
++      sidebarProjectGroupingOverrides: {
++        "laptop:/Users/me/mac-proj": "section:Local Mac",
++        "remote-box:/home/dev/.t3/projects/demo-int": "section:Primary",
++        "remote-box:/home/dev/alpha-app": "section:Backend Apps",
++        "remote-box:/home/dev/beta-app": "section:Backend Apps",
++      },
++      boringSidebarEnabled: true,
++      sidebarProjectSortOrder: "manual",
++    });
++    expect(resolved.projectOrder).toEqual([
++      "remote-box:/home/dev/.t3/projects/demo-int",
++      "remote-box:/home/dev/alpha-app",
++      "remote-box:/home/dev/beta-app",
++      "remote-box:/home/dev/extra",
++      "laptop:/Users/me/mac-proj",
++    ]);
++  });
++});
+diff --git a/apps/web/src/hooks/useAvaSidebarLayout.ts b/apps/web/src/hooks/useAvaSidebarLayout.ts
+new file mode 100644
+index 0000000000..6d2bbdb7e5
+--- /dev/null
++++ b/apps/web/src/hooks/useAvaSidebarLayout.ts
+@@ -0,0 +1,181 @@
++import {
++  formatSidebarProjectSectionOverride,
++  parseSidebarProjectSectionOverride,
++  type AvaSidebarLayout,
++  type ClientSettingsPatch,
++  type EnvironmentId,
++  type SidebarProjectGroupingOverride,
++} from "@t3tools/contracts";
++import {
++  derivePhysicalProjectKey,
++  getProjectOrderKey,
++} from "@t3tools/client-runtime/state/project-grouping";
++import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
++import { normalizeProjectPathForComparison } from "@t3tools/client-runtime/state/projects";
++import { appAtomRegistry } from "../rpc/atomRegistry";
++import { readProjects, subscribeProjects } from "../state/entities";
++import { environmentServerConfigsAtom } from "../state/server";
++import { useUiStateStore } from "../uiStateStore";
++import { getClientSettingsSnapshot, persistClientSettingsPatch } from "./useSettings";
++
++const APPLIED_SIDEBAR_LAYOUT_STORAGE_PREFIX = "t3ava:sidebar-layout-applied:v1:";
++
++export interface ResolvedAvaSidebarLayout {
++  readonly clientSettingsPatch: ClientSettingsPatch;
++  readonly projectOrder: readonly string[];
++  readonly matchedProjectCount: number;
++}
++
++export function resolveAvaSidebarLayout(input: {
++  readonly environmentId: EnvironmentId;
++  readonly layout: AvaSidebarLayout;
++  readonly projects: ReadonlyArray<Pick<EnvironmentProject, "environmentId" | "id" | "workspaceRoot">>;
++  readonly currentOverrides: Readonly<Record<string, SidebarProjectGroupingOverride>>;
++  readonly currentProjectOrder: ReadonlyArray<string>;
++}): ResolvedAvaSidebarLayout {
++  const envProjects = input.projects.filter(
++    (project) => project.environmentId === input.environmentId,
++  );
++  const byId = new Map<string, (typeof envProjects)[number]>();
++  const byNormalizedRoot = new Map<string, (typeof envProjects)[number]>();
++  const envPhysicalKeys = new Set<string>();
++  for (const project of envProjects) {
++    byId.set(project.id, project);
++    byNormalizedRoot.set(normalizeProjectPathForComparison(project.workspaceRoot), project);
++    envPhysicalKeys.add(derivePhysicalProjectKey(project));
++  }
++
++  const nextOverrides: Record<string, SidebarProjectGroupingOverride> = {};
++  for (const [key, value] of Object.entries(input.currentOverrides)) {
++    // Drop prior section overrides for this environment so re-applying cleanly moves projects.
++    if (envPhysicalKeys.has(key) && parseSidebarProjectSectionOverride(value) !== null) {
++      continue;
++    }
++    nextOverrides[key] = value;
++  }
++
++  const orderedEnvKeys: string[] = [];
++  const seenEnvKeys = new Set<string>();
++  let matchedProjectCount = 0;
++
++  for (const section of input.layout.sections) {
++    const override = formatSidebarProjectSectionOverride(section.name);
++    if (override === null) continue;
++    const matchedInSection: Array<(typeof envProjects)[number]> = [];
++    for (const id of section.projectIds) {
++      const project = byId.get(id);
++      if (project) matchedInSection.push(project);
++    }
++    for (const root of section.workspaceRoots) {
++      const project = byNormalizedRoot.get(normalizeProjectPathForComparison(root));
++      if (project) matchedInSection.push(project);
++    }
++    for (const project of matchedInSection) {
++      const physicalKey = derivePhysicalProjectKey(project);
++      nextOverrides[physicalKey] = override;
++      const orderKey = getProjectOrderKey(project);
++      if (!seenEnvKeys.has(orderKey)) {
++        seenEnvKeys.add(orderKey);
++        orderedEnvKeys.push(orderKey);
++        matchedProjectCount += 1;
++      }
++    }
++  }
++
++  // Keep any remaining projects in this environment (in their existing order), then other environments.
++  const remainingEnvKeys: string[] = [];
++  const otherEnvKeys: string[] = [];
++  for (const key of input.currentProjectOrder) {
++    if (seenEnvKeys.has(key)) continue;
++    if (envPhysicalKeys.has(key)) {
++      seenEnvKeys.add(key);
++      remainingEnvKeys.push(key);
++    } else {
++      otherEnvKeys.push(key);
++    }
++  }
++  for (const project of envProjects) {
++    const orderKey = getProjectOrderKey(project);
++    if (!seenEnvKeys.has(orderKey)) {
++      seenEnvKeys.add(orderKey);
++      remainingEnvKeys.push(orderKey);
++    }
++  }
++
++  const clientSettingsPatch: ClientSettingsPatch = {
++    sidebarProjectGroupingOverrides: nextOverrides,
++    ...(input.layout.boringSidebarEnabled !== undefined
++      ? { boringSidebarEnabled: input.layout.boringSidebarEnabled }
++      : {}),
++    ...(input.layout.sidebarProjectSortOrder !== undefined
++      ? { sidebarProjectSortOrder: input.layout.sidebarProjectSortOrder }
++      : {}),
++  };
++
++  return {
++    clientSettingsPatch,
++    projectOrder: [...orderedEnvKeys, ...remainingEnvKeys, ...otherEnvKeys],
++    matchedProjectCount,
++  };
++}
++
++function readAppliedGeneration(storageKey: string): string | null {
++  if (typeof window === "undefined") return null;
++  try {
++    return window.localStorage.getItem(storageKey);
++  } catch {
++    return null;
++  }
++}
++
++function writeAppliedGeneration(storageKey: string, generation: string): void {
++  try {
++    window.localStorage.setItem(storageKey, generation);
++  } catch {}
++}
++
++function adoptAvaSidebarLayouts(): void {
++  if (typeof window === "undefined") return;
++  const configs = appAtomRegistry.get(environmentServerConfigsAtom);
++  const projects = readProjects();
++  for (const [environmentId, config] of configs) {
++    if (config === null) continue;
++    const layout = config.settings.avaSidebarLayout;
++    const setAt = config.settings.avaSidebarLayoutSetAt;
++    if (layout === null || setAt.length === 0) continue;
++
++    const storageKey = `${APPLIED_SIDEBAR_LAYOUT_STORAGE_PREFIX}${environmentId}`;
++    if (readAppliedGeneration(storageKey) === setAt) continue;
++
++    const envProjects = projects.filter((project) => project.environmentId === environmentId);
++    // Wait until this environment's project list hydrates before marking a non-empty layout applied.
++    if (layout.sections.length > 0 && envProjects.length === 0) continue;
++
++    const currentSettings = getClientSettingsSnapshot();
++    const currentUiState = useUiStateStore.getState();
++    const resolved = resolveAvaSidebarLayout({
++      environmentId,
++      layout,
++      projects,
++      currentOverrides: currentSettings.sidebarProjectGroupingOverrides,
++      currentProjectOrder: currentUiState.projectOrder,
++    });
++
++    if (layout.sections.length > 0 && resolved.matchedProjectCount === 0) continue;
++
++    useUiStateStore.getState().setProjectOrder(resolved.projectOrder);
++    void persistClientSettingsPatch(resolved.clientSettingsPatch);
++    writeAppliedGeneration(storageKey, setAt);
++  }
++}
++
++export function startAvaSidebarLayoutAdoption(): () => void {
++  const unsubscribes = [
++    appAtomRegistry.subscribe(environmentServerConfigsAtom, adoptAvaSidebarLayouts),
++    subscribeProjects(adoptAvaSidebarLayouts),
++  ];
++  adoptAvaSidebarLayouts();
++  return () => {
++    for (const unsubscribe of unsubscribes) unsubscribe();
++  };
++}
+diff --git a/apps/web/src/hooks/useSettings.ts b/apps/web/src/hooks/useSettings.ts
+index 9cb27b4cc2..17618b114c 100644
+--- a/apps/web/src/hooks/useSettings.ts
++++ b/apps/web/src/hooks/useSettings.ts
+@@ -93,7 +93,7 @@ function emitClientSettingsHydrationChange() {
+   }
+ }
+ 
+-function getClientSettingsSnapshot(): ClientSettings {
++export function getClientSettingsSnapshot(): ClientSettings {
+   return clientSettingsSnapshot;
+ }
+ 
+diff --git a/apps/web/src/uiStateStore.ts b/apps/web/src/uiStateStore.ts
+index 38512d0659..42b23b0f64 100644
+--- a/apps/web/src/uiStateStore.ts
++++ b/apps/web/src/uiStateStore.ts
+@@ -360,6 +360,20 @@ export function reorderProjects(
+   };
+ }
+ 
++export function setProjectOrder(state: UiState, projectOrder: readonly string[]): UiState {
++  const sanitized = sanitizeStringArray(projectOrder);
++  if (
++    sanitized.length === state.projectOrder.length &&
++    sanitized.every((id, index) => state.projectOrder[index] === id)
++  ) {
++    return state;
++  }
++  return {
++    ...state,
++    projectOrder: sanitized,
++  };
++}
++
+ interface UiStateStore extends UiState {
+   markThreadVisited: (threadId: string, visitedAt: string) => void;
+   markThreadUnread: (threadId: string, latestTurnCompletedAt: string | null | undefined) => void;
+@@ -367,6 +381,7 @@ interface UiStateStore extends UiState {
+   setSidebarProjectScopeKeys: (projectKeys: readonly string[]) => void;
+   setPullRequestMergeMethod: (method: PullRequestMergeMethod) => void;
+   setProjectExpanded: (projectIds: string | readonly string[], expanded: boolean) => void;
++  setProjectOrder: (projectOrder: readonly string[]) => void;
+   reorderProjects: (
+     currentProjectOrder: readonly string[],
+     draggedProjectIds: readonly string[],
+@@ -387,6 +402,7 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
+   setPullRequestMergeMethod: (method) => set((state) => setPullRequestMergeMethod(state, method)),
+   setProjectExpanded: (projectIds, expanded) =>
+     set((state) => setProjectExpanded(state, projectIds, expanded)),
++  setProjectOrder: (projectOrder) => set((state) => setProjectOrder(state, projectOrder)),
+   reorderProjects: (currentProjectOrder, draggedProjectIds, targetProjectIds) =>
+     set((state) =>
+       reorderProjects(state, currentProjectOrder, draggedProjectIds, targetProjectIds),
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 368f6b2a8a..b5625927c4 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -88,6 +88,22 @@ export const SidebarProjectGroupingMode = Schema.Literals([
+ export type SidebarProjectGroupingMode = typeof SidebarProjectGroupingMode.Type;
+ const DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE: SidebarProjectGroupingMode = "repository";
+ 
++export const AvaSidebarSection = Schema.Struct({
++  name: TrimmedNonEmptyString,
++  projectIds: Schema.Array(ProjectId).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
++  workspaceRoots: Schema.Array(TrimmedNonEmptyString).pipe(
++    Schema.withDecodingDefault(Effect.succeed([])),
++  ),
++});
++export type AvaSidebarSection = typeof AvaSidebarSection.Type;
++
++export const AvaSidebarLayout = Schema.Struct({
++  sections: Schema.Array(AvaSidebarSection).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
++  boringSidebarEnabled: Schema.optionalKey(Schema.Boolean),
++  sidebarProjectSortOrder: Schema.optionalKey(SidebarProjectSortOrder),
++});
++export type AvaSidebarLayout = typeof AvaSidebarLayout.Type;
++
+ export const SIDEBAR_PROJECT_SECTION_PREFIX = "section:" as const;
+ export type SidebarProjectSectionGrouping = `${typeof SIDEBAR_PROJECT_SECTION_PREFIX}${string}`;
+ export const SidebarProjectSectionGrouping = Schema.TemplateLiteral([
+@@ -1607,6 +1623,12 @@ export const ServerSettings = Schema.Struct({
+   defaultAppearanceSetAt: Schema.String.check(Schema.isMaxLength(64)).pipe(
+     Schema.withDecodingDefault(Effect.succeed("")),
+   ),
++  avaSidebarLayout: Schema.NullOr(AvaSidebarLayout).pipe(
++    Schema.withDecodingDefault(Effect.succeed(null)),
++  ),
++  avaSidebarLayoutSetAt: Schema.String.check(Schema.isMaxLength(64)).pipe(
++    Schema.withDecodingDefault(Effect.succeed("")),
++  ),
+   environmentIcon: ForwardCompatibleNullable(EnvironmentMachineKind).pipe(
+     Schema.withDecodingDefault(Effect.succeed(null)),
+   ),
+@@ -2030,6 +2052,8 @@ export const ServerSettingsPatch = Schema.Struct({
+   defaultThemeSetAt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+   defaultAppearance: Schema.optionalKey(DefaultAppearancePreference),
+   defaultAppearanceSetAt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
++  avaSidebarLayout: Schema.optionalKey(Schema.NullOr(AvaSidebarLayout)),
++  avaSidebarLayoutSetAt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+   environmentIcon: Schema.optionalKey(Schema.NullOr(EnvironmentMachineKind)),
+   defaultThreadEnvMode: Schema.optionalKey(Schema.NullOr(ThreadEnvMode)),
+   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
+@@ -2092,7 +2116,14 @@ export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
+ 
+ /** The theme service sets theme defaults after it validates them, so clients cannot. */
+ export const ClientServerSettingsPatch = ServerSettingsPatch.mapFields(
+-  Struct.omit(["defaultTheme", "defaultThemeSetAt", "defaultAppearance", "defaultAppearanceSetAt"]),
++  Struct.omit([
++    "defaultTheme",
++    "defaultThemeSetAt",
++    "defaultAppearance",
++    "defaultAppearanceSetAt",
++    "avaSidebarLayout",
++    "avaSidebarLayoutSetAt",
++  ]),
+ );
+ 
+ /** The host runs saved project scripts, some without anyone asking: on worktree creation and on settle. */
+diff --git a/packages/shared/src/t3McpToolPresentation.ts b/packages/shared/src/t3McpToolPresentation.ts
+index 5646ce7786..6e881a568b 100644
+--- a/packages/shared/src/t3McpToolPresentation.ts
++++ b/packages/shared/src/t3McpToolPresentation.ts
+@@ -433,6 +433,10 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
+     ["Import", "Importing", "Imported", "a Claude session"],
+     "thread-create",
+   ),
++  t3_sidebar_layout: tool(
++    ["Configure", "Configuring", "Configured", "the sidebar layout"],
++    "environment-update",
++  ),
+   t3_attachment_prepare_upload: tool(
+     ["Prepare", "Preparing", "Prepared", "an attachment upload"],
+     "attachment-prepare",
+-- 
+2.43.0
+

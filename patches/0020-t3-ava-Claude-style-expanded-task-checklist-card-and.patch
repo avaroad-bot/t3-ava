@@ -1,0 +1,966 @@
+From ef3099b80b9896c02482c1fd0536a26582eee3b4 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:17 +0000
+Subject: [PATCH 20/33] t3-ava: Claude-style expanded task checklist card and
+
+---
+ apps/web/src/components/ChatView.tsx          |   1 +
+ .../chat/LiveWorkingLine.browser.test.tsx     |  10 +-
+ .../chat/LiveWorkingLine.logic.test.ts        |  40 +--
+ .../components/chat/LiveWorkingLine.logic.ts  |  69 +++--
+ .../src/components/chat/LiveWorkingLine.tsx   | 205 +++++++------
+ .../chat/PinnedTaskList.browser.test.tsx      |  13 +-
+ .../src/components/chat/PinnedTaskList.tsx    | 271 ++++++++----------
+ .../components/chat/TimelineWorkGroupRows.tsx |   5 +-
+ 8 files changed, 325 insertions(+), 289 deletions(-)
+
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 678a7f2a69..8f3e0e800f 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -3938,6 +3938,7 @@ export default function ChatView(props: ChatViewProps) {
+                                         turnItems={serverProjection?.turnItems ?? EMPTY_TURN_ITEMS}
+                                         isWorking={isWorking}
+                                         activeRunId={activeRunningTurnId}
++                                        runStartedAt={activeActivityRun?.startedAt ?? null}
+                                         showScrollToBottom={showScrollToBottom}
+                                         onJumpToBottom={() => scrollToEnd(true)}
+                                       />
+diff --git a/apps/web/src/components/chat/LiveWorkingLine.browser.test.tsx b/apps/web/src/components/chat/LiveWorkingLine.browser.test.tsx
+index 1e35083376..60f2c80215 100644
+--- a/apps/web/src/components/chat/LiveWorkingLine.browser.test.tsx
++++ b/apps/web/src/components/chat/LiveWorkingLine.browser.test.tsx
+@@ -7,7 +7,7 @@ import { render } from "../../../test/render";
+ import { ComposerBanner } from "./ComposerBanner";
+ import { LiveWorkingLine } from "./LiveWorkingLine";
+ 
+-it("renders the active foreground command above the composer and jumps to bottom on click", async () => {
++it("renders the Claude-style quiet working line and toggles tool detail on click", async () => {
+   const onJumpToBottom = vi.fn();
+   const cmdItem = {
+     id: TurnItemId.make("cmd-1"),
+@@ -40,9 +40,9 @@ it("renders the active foreground command above the composer and jumps to bottom
+     </ComposerBanner.Column>,
+   );
+ 
+-  await expect.element(screen.getByText("Running")).toBeVisible();
+-  await expect.element(screen.getByText("pnpm test")).toBeVisible();
++  await expect.element(screen.getByText("Running a command")).toBeVisible();
++  await expect.element(screen.getByText("pnpm test")).not.toBeInTheDocument();
+ 
+-  await screen.getByRole("button", { name: "Jump to latest output" }).click();
+-  expect(onJumpToBottom).toHaveBeenCalledTimes(1);
++  await screen.getByRole("button", { name: "Show active tool detail" }).click();
++  await expect.element(screen.getByText("pnpm test")).toBeVisible();
+ });
+diff --git a/apps/web/src/components/chat/LiveWorkingLine.logic.test.ts b/apps/web/src/components/chat/LiveWorkingLine.logic.test.ts
+index a3a1991777..630de24fa7 100644
+--- a/apps/web/src/components/chat/LiveWorkingLine.logic.test.ts
++++ b/apps/web/src/components/chat/LiveWorkingLine.logic.test.ts
+@@ -64,7 +64,7 @@ describe("deriveLiveWorkingTool", () => {
+     expect(result).toEqual({
+       itemId: "item-2",
+       kind: "command",
+-      verb: "Running",
++      verb: "Running a command",
+       detail: "pnpm vitest run",
+       monospaceDetail: true,
+       startedAtMs: Date.parse("2026-11-27T12:00:00.000Z"),
+@@ -118,36 +118,38 @@ describe("deriveLiveWorkingTool", () => {
+     expect(result?.monospaceDetail).toBe(true);
+   });
+ 
+-  it("shows Thinking/Responding fallback only when scrolled up away from the bottom", () => {
++  it("shows Thinking fallback while working even at the bottom of the chat", () => {
+     const reasoning = makeItem({
+       id: "item-think",
+       type: "reasoning",
+       title: "Planning patch layout",
+     });
+ 
+-    expect(
+-      deriveLiveWorkingTool(
+-        {
+-          turnItems: [reasoning],
+-          isWorking: true,
+-          activeRunId: "run-1" as RunId,
+-          showScrollToBottom: false,
+-        },
+-        passthroughResolve,
+-      ),
+-    ).toBeNull();
+-
+-    const whenScrolledUp = deriveLiveWorkingTool(
++    const atBottom = deriveLiveWorkingTool(
+       {
+         turnItems: [reasoning],
+         isWorking: true,
+         activeRunId: "run-1" as RunId,
+-        showScrollToBottom: true,
++        showScrollToBottom: false,
++      },
++      passthroughResolve,
++    );
++    expect(atBottom?.kind).toBe("thinking");
++    expect(atBottom?.verb).toBe("Thinking");
++    expect(atBottom?.detail).toBe("Planning patch layout");
++
++    const earlyFallback = deriveLiveWorkingTool(
++      {
++        turnItems: [],
++        isWorking: true,
++        activeRunId: "run-1" as RunId,
++        showScrollToBottom: false,
++        runStartedAt: "2026-11-27T12:00:00.000Z",
+       },
+       passthroughResolve,
+     );
+-    expect(whenScrolledUp?.kind).toBe("thinking");
+-    expect(whenScrolledUp?.verb).toBe("Thinking");
+-    expect(whenScrolledUp?.detail).toBe("Planning patch layout");
++    expect(earlyFallback?.kind).toBe("thinking");
++    expect(earlyFallback?.verb).toBe("Thinking");
++    expect(earlyFallback?.startedAtMs).toBe(Date.parse("2026-11-27T12:00:00.000Z"));
+   });
+ });
+diff --git a/apps/web/src/components/chat/LiveWorkingLine.logic.ts b/apps/web/src/components/chat/LiveWorkingLine.logic.ts
+index f0bc66a1fa..caed3e4a04 100644
+--- a/apps/web/src/components/chat/LiveWorkingLine.logic.ts
++++ b/apps/web/src/components/chat/LiveWorkingLine.logic.ts
+@@ -17,7 +17,7 @@ export type LiveWorkingToolKind =
+   | "thinking";
+ 
+ export interface LiveWorkingToolState {
+-  readonly itemId: TurnItemId;
++  readonly itemId: TurnItemId | null;
+   readonly kind: LiveWorkingToolKind;
+   readonly verb: string;
+   readonly detail: string | null;
+@@ -62,9 +62,15 @@ function itemStartedAtMs(item: ThreadStructure["turnItems"][number]): number | n
+   return DateTime.toEpochMillis(item.startedAt);
+ }
+ 
++function parseIsoMs(iso: string | null | undefined): number | null {
++  if (!iso) return null;
++  const ms = Date.parse(iso);
++  return Number.isFinite(ms) ? ms : null;
++}
++
+ /**
+- * Derive a single-line live status for the currently running foreground tool so the user can
+- * always see what the agent is doing right above the composer — even while scrolled up.
++ * Derive a Claude-style quiet single-line live status for the currently active foreground action
++ * directly above the composer whenever the thread is working.
+  */
+ export function deriveLiveWorkingTool(
+   input: {
+@@ -72,12 +78,14 @@ export function deriveLiveWorkingTool(
+     readonly isWorking: boolean;
+     readonly activeRunId: RunId | null;
+     readonly showScrollToBottom: boolean;
++    readonly runStartedAt?: string | null | undefined;
+   },
+   resolve: MessageResolver = m,
+ ): LiveWorkingToolState | null {
+-  const { turnItems, isWorking, activeRunId, showScrollToBottom } = input;
++  const { turnItems, isWorking, activeRunId, runStartedAt } = input;
+   if (!isWorking) return null;
+ 
++  const fallbackStartedAtMs = parseIsoMs(runStartedAt);
+   let fallbackThinking: LiveWorkingToolState | null = null;
+ 
+   for (let index = turnItems.length - 1; index >= 0; index -= 1) {
+@@ -86,16 +94,18 @@ export function deriveLiveWorkingTool(
+     if (item.status !== "running" && item.status !== "pending") continue;
+     if (activeRunId !== null && item.runId !== null && item.runId !== activeRunId) continue;
+ 
++    const startedAtMs = itemStartedAtMs(item) ?? fallbackStartedAtMs;
++
+     switch (item.type) {
+       case "command_execution": {
+         const command = normalizeInlineText(commandDisplayText(item.input));
+         return {
+           itemId: item.id,
+           kind: "command",
+-          verb: resolve(msg("Running")),
++          verb: resolve(msg("Running a command")),
+           detail: command ?? normalizeInlineText(item.title),
+           monospaceDetail: command !== null,
+-          startedAtMs: itemStartedAtMs(item),
++          startedAtMs,
+         };
+       }
+       case "file_change": {
+@@ -103,10 +113,10 @@ export function deriveLiveWorkingTool(
+         return {
+           itemId: item.id,
+           kind: "file",
+-          verb: resolve(msg("Editing")),
++          verb: resolve(msg("Editing files")),
+           detail: fileName ?? normalizeInlineText(item.title),
+           monospaceDetail: fileName !== null,
+-          startedAtMs: itemStartedAtMs(item),
++          startedAtMs,
+         };
+       }
+       case "file_search": {
+@@ -114,10 +124,10 @@ export function deriveLiveWorkingTool(
+         return {
+           itemId: item.id,
+           kind: "search",
+-          verb: resolve(msg("Searching")),
++          verb: resolve(msg("Searching files")),
+           detail: pattern ?? normalizeInlineText(item.title),
+           monospaceDetail: pattern !== null,
+-          startedAtMs: itemStartedAtMs(item),
++          startedAtMs,
+         };
+       }
+       case "web_search": {
+@@ -125,10 +135,10 @@ export function deriveLiveWorkingTool(
+         return {
+           itemId: item.id,
+           kind: "web",
+-          verb: resolve(msg("Searching web")),
++          verb: resolve(msg("Searching the web")),
+           detail: query ?? normalizeInlineText(item.title),
+           monospaceDetail: false,
+-          startedAtMs: itemStartedAtMs(item),
++          startedAtMs,
+         };
+       }
+       case "dynamic_tool": {
+@@ -136,24 +146,24 @@ export function deriveLiveWorkingTool(
+         const verb =
+           normalizeInlineText(item.title) ??
+           normalizeInlineText(item.toolName) ??
+-          resolve(msg("Running tool"));
++          resolve(msg("Running a tool"));
+         return {
+           itemId: item.id,
+           kind: "tool",
+           verb,
+           detail: extracted.detail,
+           monospaceDetail: extracted.monospace,
+-          startedAtMs: itemStartedAtMs(item),
++          startedAtMs,
+         };
+       }
+       case "subagent": {
+         return {
+           itemId: item.id,
+           kind: "subagent",
+-          verb: normalizeInlineText(item.title) ?? resolve(msg("Subagent")),
++          verb: normalizeInlineText(item.title) ?? resolve(msg("Running a subagent")),
+           detail: normalizeInlineText(item.progress),
+           monospaceDetail: false,
+-          startedAtMs: itemStartedAtMs(item),
++          startedAtMs,
+         };
+       }
+       case "compaction": {
+@@ -163,31 +173,31 @@ export function deriveLiveWorkingTool(
+           verb: resolve(msg("Compacting context")),
+           detail: null,
+           monospaceDetail: false,
+-          startedAtMs: itemStartedAtMs(item),
++          startedAtMs,
+         };
+       }
+       case "reasoning": {
+-        if (showScrollToBottom && fallbackThinking === null) {
++        if (fallbackThinking === null) {
+           fallbackThinking = {
+             itemId: item.id,
+             kind: "thinking",
+             verb: resolve(msg("Thinking")),
+             detail: normalizeInlineText(item.title),
+             monospaceDetail: false,
+-            startedAtMs: itemStartedAtMs(item),
++            startedAtMs,
+           };
+         }
+         break;
+       }
+       case "assistant_message": {
+-        if (showScrollToBottom && fallbackThinking === null) {
++        if (fallbackThinking === null) {
+           fallbackThinking = {
+             itemId: item.id,
+             kind: "thinking",
+             verb: resolve(msg("Responding")),
+             detail: null,
+             monospaceDetail: false,
+-            startedAtMs: itemStartedAtMs(item),
++            startedAtMs,
+           };
+         }
+         break;
+@@ -197,5 +207,20 @@ export function deriveLiveWorkingTool(
+     }
+   }
+ 
+-  return fallbackThinking;
++  if (fallbackThinking !== null) {
++    return fallbackThinking;
++  }
++
++  if (fallbackStartedAtMs !== null) {
++    return {
++      itemId: null,
++      kind: "thinking",
++      verb: resolve(msg("Thinking")),
++      detail: null,
++      monospaceDetail: false,
++      startedAtMs: fallbackStartedAtMs,
++    };
++  }
++
++  return null;
+ }
+diff --git a/apps/web/src/components/chat/LiveWorkingLine.tsx b/apps/web/src/components/chat/LiveWorkingLine.tsx
+index a8852f5a33..381f82b1f9 100644
+--- a/apps/web/src/components/chat/LiveWorkingLine.tsx
++++ b/apps/web/src/components/chat/LiveWorkingLine.tsx
+@@ -2,61 +2,71 @@ import type { RunId } from "@t3tools/contracts";
+ import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+ import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+ import { useGT, useMessages } from "gt-react";
+-import {
+-  ArrowDownIcon,
+-  BotIcon,
+-  FilePenLineIcon,
+-  GlobeIcon,
+-  Loader2Icon,
+-  Minimize2Icon,
+-  SearchIcon,
+-  TerminalIcon,
+-  WrenchIcon,
+-} from "lucide-react";
++import { ChevronRightIcon } from "lucide-react";
++import { useState } from "react";
+ 
+ import { tickTextContent } from "~/lib/tickTextContent";
+ import { cn } from "~/lib/utils";
+-import { Button } from "../ui/button";
+-import { ComposerBanner } from "./ComposerBanner";
+-import { deriveLiveWorkingTool, type LiveWorkingToolKind } from "./LiveWorkingLine.logic";
++import { deriveLiveWorkingTool } from "./LiveWorkingLine.logic";
+ 
+ const FADE_IN =
+   "transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none";
+ 
+-function WorkingToolIcon({ kind }: { readonly kind: LiveWorkingToolKind }) {
+-  switch (kind) {
+-    case "command":
+-      return <TerminalIcon />;
+-    case "file":
+-      return <FilePenLineIcon />;
+-    case "search":
+-      return <SearchIcon />;
+-    case "web":
+-      return <GlobeIcon />;
+-    case "subagent":
+-      return <BotIcon />;
+-    case "compaction":
+-      return <Minimize2Icon />;
+-    case "tool":
+-      return <WrenchIcon />;
+-    case "thinking":
+-      return <Loader2Icon className="animate-spin" />;
+-  }
++function CoralWorkingDots() {
++  return (
++    <svg
++      aria-hidden
++      viewBox="0 0 14 14"
++      className="size-3.5 shrink-0 text-[#d97757]"
++      fill="currentColor"
++    >
++      <circle
++        cx="3.5"
++        cy="3.5"
++        r="1.65"
++        className="animate-pulse motion-reduce:animate-none"
++        style={{ animationDelay: "0ms" }}
++      />
++      <circle
++        cx="10.5"
++        cy="3.5"
++        r="1.65"
++        className="animate-pulse motion-reduce:animate-none"
++        style={{ animationDelay: "180ms" }}
++      />
++      <circle
++        cx="10.5"
++        cy="10.5"
++        r="1.65"
++        className="animate-pulse motion-reduce:animate-none"
++        style={{ animationDelay: "360ms" }}
++      />
++      <circle
++        cx="3.5"
++        cy="10.5"
++        r="1.65"
++        className="animate-pulse motion-reduce:animate-none"
++        style={{ animationDelay: "540ms" }}
++      />
++    </svg>
++  );
+ }
+ 
+ /**
+- * Compact single-line live indicator pinned above the composer showing the currently active
+- * foreground tool call and elapsed duration, with a one-click jump back to the latest output.
++ * Claude-style quiet borderless live working line sitting directly above the pill composer:
++ * coral 4-dot spinner + muted activity verb + ticking elapsed duration + expandable chevron.
+  */
+ export function LiveWorkingLine(props: {
+   readonly turnItems: ThreadStructure["turnItems"];
+   readonly isWorking: boolean;
+   readonly activeRunId: RunId | null;
++  readonly runStartedAt?: string | null | undefined;
+   readonly showScrollToBottom: boolean;
+   readonly onJumpToBottom: () => void;
+ }) {
+   const gt = useGT();
+   const resolve = useMessages();
++  const [detailOpen, setDetailOpen] = useState(false);
+ 
+   const active = deriveLiveWorkingTool(
+     {
+@@ -64,6 +74,7 @@ export function LiveWorkingLine(props: {
+       isWorking: props.isWorking,
+       activeRunId: props.activeRunId,
+       showScrollToBottom: props.showScrollToBottom,
++      runStartedAt: props.runStartedAt,
+     },
+     resolve,
+   );
+@@ -71,69 +82,77 @@ export function LiveWorkingLine(props: {
+   if (active === null) return null;
+ 
+   const startedAtMs = active.startedAtMs;
++  const hasDetail = active.detail !== null;
++  const canInteract = hasDetail || props.showScrollToBottom;
++
++  const handleClick = () => {
++    if (hasDetail) {
++      setDetailOpen((open) => !open);
++    } else if (props.showScrollToBottom) {
++      props.onJumpToBottom();
++    }
++  };
+ 
+   return (
+-    <ComposerBanner.Attachment
++    <div
+       data-live-working-line="true"
+       data-working-kind={active.kind}
+-      className={FADE_IN}
++      className={cn("px-2 pt-1 pb-2.5", FADE_IN)}
+     >
+-      <ComposerBanner.Root variant="default">
+-        <ComposerBanner.Row>
+-          <ComposerBanner.Icon className="text-foreground/80">
+-            <WorkingToolIcon kind={active.kind} />
+-          </ComposerBanner.Icon>
+-
+-          <ComposerBanner.Content className="min-w-0">
+-            <button
+-              type="button"
+-              onClick={props.onJumpToBottom}
+-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-start outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+-            >
+-              <span
+-                aria-hidden
+-                className="size-1.5 shrink-0 animate-pulse rounded-full bg-success motion-reduce:animate-none"
+-              />
+-              <span className="shrink-0 font-medium text-foreground/90">{active.verb}</span>
+-              {active.detail ? (
+-                <>
+-                  <ComposerBanner.Separator />
+-                  <span
+-                    className={cn(
+-                      "min-w-0 truncate text-muted-foreground",
+-                      active.monospaceDetail && "font-mono text-2xs",
+-                    )}
+-                  >
+-                    {active.detail}
+-                  </span>
+-                </>
+-              ) : null}
+-            </button>
+-          </ComposerBanner.Content>
++      <div className="flex min-w-0 items-center gap-2.5">
++        <button
++          type="button"
++          onClick={handleClick}
++          disabled={!canInteract}
++          aria-expanded={hasDetail ? detailOpen : undefined}
++          aria-label={
++            hasDetail
++              ? detailOpen
++                ? gt("Hide active tool detail")
++                : gt("Show active tool detail")
++              : props.showScrollToBottom
++                ? gt("Jump to latest output")
++                : active.verb
++          }
++          className={cn(
++            "inline-flex min-w-0 items-center gap-2.5 rounded-md text-sm/5 text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++            canInteract ? "cursor-pointer hover:text-foreground" : "cursor-default",
++          )}
++        >
++          <CoralWorkingDots />
++          <span className="truncate">{active.verb}</span>
++          {startedAtMs !== null ? (
++            <span
++              ref={tickTextContent(
++                (nowMs) => formatDuration(Math.max(1_000, nowMs - startedAtMs), resolve),
++                true,
++              )}
++              className="shrink-0 tabular-nums text-muted-foreground/80"
++            />
++          ) : null}
++          {canInteract ? (
++            <ChevronRightIcon
++              aria-hidden
++              className={cn(
++                "size-3.5 shrink-0 text-muted-foreground/70 transition-transform duration-150",
++                detailOpen && hasDetail && "rotate-90",
++              )}
++            />
++          ) : null}
++        </button>
++      </div>
+ 
+-          <ComposerBanner.Actions>
+-            {startedAtMs !== null ? (
+-              <span
+-                ref={tickTextContent(
+-                  (nowMs) => formatDuration(Math.max(1_000, nowMs - startedAtMs), resolve),
+-                  true,
+-                )}
+-                className="pe-1 text-2xs tabular-nums text-muted-foreground"
+-              />
+-            ) : null}
+-            {props.showScrollToBottom ? (
+-              <Button
+-                size="icon-xs"
+-                variant="ghost"
+-                aria-label={gt("Jump to latest output")}
+-                onClick={props.onJumpToBottom}
+-              >
+-                <ArrowDownIcon className="size-3.5" />
+-              </Button>
+-            ) : null}
+-          </ComposerBanner.Actions>
+-        </ComposerBanner.Row>
+-      </ComposerBanner.Root>
+-    </ComposerBanner.Attachment>
++      {detailOpen && active.detail ? (
++        <div
++          data-live-working-detail="true"
++          className={cn(
++            "mt-1.5 ms-6 truncate text-xs text-muted-foreground/85",
++            active.monospaceDetail && "font-mono",
++          )}
++        >
++          {active.detail}
++        </div>
++      ) : null}
++    </div>
+   );
+ }
+diff --git a/apps/web/src/components/chat/PinnedTaskList.browser.test.tsx b/apps/web/src/components/chat/PinnedTaskList.browser.test.tsx
+index fe451562d1..571ef9a66d 100644
+--- a/apps/web/src/components/chat/PinnedTaskList.browser.test.tsx
++++ b/apps/web/src/components/chat/PinnedTaskList.browser.test.tsx
+@@ -32,7 +32,7 @@ function makeTodoItem(
+   };
+ }
+ 
+-it("renders collapsed summary, expands to show all steps, and reappears on a newer todo item after dismissal", async () => {
++it("renders expanded checklist card by default, supports collapsing/dismissing, and reappears on newer todo item", async () => {
+   const first = makeTodoItem("todo-1", [
+     { id: "1", text: "Inspect codebase", status: "completed" },
+     { id: "2", text: "Implement pinned task list", status: "running" },
+@@ -45,16 +45,19 @@ it("renders collapsed summary, expands to show all steps, and reappears on a new
+     </ComposerBanner.Column>,
+   );
+ 
+-  await expect.element(screen.getByText("Tasks 1/3")).toBeVisible();
++  await expect.element(screen.getByText("Inspect codebase")).toBeVisible();
+   await expect.element(screen.getByText("Implement pinned task list")).toBeVisible();
++  await expect.element(screen.getByText("Verify in Chromium")).toBeVisible();
++
++  await screen.getByRole("button", { name: "Collapse task list" }).click();
++  await expect.element(screen.getByText("Tasks 1/3")).toBeVisible();
+   await expect.element(screen.getByText("Inspect codebase")).not.toBeInTheDocument();
+ 
+   await screen.getByRole("button", { name: "Expand task list" }).click();
+   await expect.element(screen.getByText("Inspect codebase")).toBeVisible();
+-  await expect.element(screen.getByText("Verify in Chromium")).toBeVisible();
+ 
+   await screen.getByRole("button", { name: "Hide task list" }).click();
+-  await expect.element(screen.getByText("Tasks 1/3")).not.toBeInTheDocument();
++  await expect.element(screen.getByText("Inspect codebase")).not.toBeInTheDocument();
+ 
+   const second = makeTodoItem("todo-2", [
+     { id: "1", text: "Inspect codebase", status: "completed" },
+@@ -66,5 +69,5 @@ it("renders collapsed summary, expands to show all steps, and reappears on a new
+       <PinnedTaskList turnItems={[first, second]} isWorking activeRunId={RunId.make("run-1")} />
+     </ComposerBanner.Column>,
+   );
+-  await expect.element(screen.getByText("Tasks 2/3")).toBeVisible();
++  await expect.element(screen.getByText("Verify in Chromium")).toBeVisible();
+ });
+diff --git a/apps/web/src/components/chat/PinnedTaskList.tsx b/apps/web/src/components/chat/PinnedTaskList.tsx
+index 66a3ed7905..a78e6334ca 100644
+--- a/apps/web/src/components/chat/PinnedTaskList.tsx
++++ b/apps/web/src/components/chat/PinnedTaskList.tsx
+@@ -5,25 +5,23 @@ import {
+   CheckCircle2Icon,
+   ChevronDownIcon,
+   ChevronUpIcon,
++  CircleDashedIcon,
+   CircleDotIcon,
+-  CircleIcon,
+-  ListTodoIcon,
+-  Loader2Icon,
++  LoaderCircleIcon,
+   XIcon,
+ } from "lucide-react";
+ import { useState } from "react";
+ 
+ import { cn } from "~/lib/utils";
+ import { Button } from "../ui/button";
+-import { ComposerBanner } from "./ComposerBanner";
+ import { derivePinnedTaskList } from "./PinnedTaskList.logic";
+ 
+ const FADE_IN =
+   "transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none";
+ 
+ /**
+- * Collapsible pinned task list tucked directly above the composer so the agent's active
+- * checklist stays visible even when tool output scrolls it out of the timeline.
++ * Claude-style expanded task checklist card pinned directly above the live working line and
++ * composer, staying visible while work is in progress and auto-hiding once completed and idle.
+  */
+ export function PinnedTaskList(props: {
+   readonly turnItems: ThreadStructure["turnItems"];
+@@ -31,7 +29,7 @@ export function PinnedTaskList(props: {
+   readonly activeRunId: RunId | null;
+ }) {
+   const gt = useGT();
+-  const [expanded, setExpanded] = useState(false);
++  const [expanded, setExpanded] = useState(true);
+   const [dismissedItemId, setDismissedItemId] = useState<string | null>(null);
+ 
+   const taskList = derivePinnedTaskList({
+@@ -44,156 +42,141 @@ export function PinnedTaskList(props: {
+     return null;
+   }
+ 
+-  const progressPercent = Math.round((taskList.completedCount / taskList.totalCount) * 100);
+   const summaryLabel = gt("Tasks {done}/{total}", {
+     done: taskList.completedCount,
+     total: taskList.totalCount,
+   });
+ 
++  if (!expanded) {
++    return (
++      <div
++        data-pinned-task-list="true"
++        data-expanded="false"
++        className={cn(
++          "mb-2 flex items-center gap-2 rounded-2xl border border-border/75 bg-card/50 px-3.5 py-2 text-sm text-muted-foreground",
++          FADE_IN,
++        )}
++      >
++        <button
++          type="button"
++          aria-expanded={false}
++          aria-label={gt("Expand task list")}
++          onClick={() => setExpanded(true)}
++          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-start outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++        >
++          {taskList.allCompleted ? (
++            <CheckCircle2Icon className="size-4 shrink-0 text-success-foreground" />
++          ) : taskList.runningCount > 0 && props.isWorking ? (
++            <LoaderCircleIcon className="size-4 shrink-0 animate-spin text-muted-foreground/75 motion-reduce:animate-none" />
++          ) : (
++            <CircleDashedIcon className="size-4 shrink-0 text-muted-foreground/70" />
++          )}
++          <span className="shrink-0 font-medium tabular-nums text-foreground/90">
++            {summaryLabel}
++          </span>
++          {taskList.currentStep ? (
++            <span className="min-w-0 truncate text-muted-foreground">
++              {taskList.currentStep.text}
++            </span>
++          ) : (
++            <span className="min-w-0 truncate text-muted-foreground">
++              {gt("All tasks completed")}
++            </span>
++          )}
++          <ChevronDownIcon className="ms-auto size-3.5 shrink-0 opacity-70" />
++        </button>
++        <Button
++          size="icon-xs"
++          variant="ghost"
++          aria-label={gt("Hide task list")}
++          onClick={() => setDismissedItemId(taskList.itemId)}
++        >
++          <XIcon className="size-3.5" />
++        </Button>
++      </div>
++    );
++  }
++
+   return (
+-    <ComposerBanner.Attachment
++    <div
+       data-pinned-task-list="true"
+-      data-expanded={expanded ? "true" : "false"}
+-      className={FADE_IN}
++      data-expanded="true"
++      className={cn(
++        "group/pinned-tasks relative mb-2 rounded-2xl border border-border/75 bg-card/50 px-4 py-3.5",
++        FADE_IN,
++      )}
+     >
+-      <ComposerBanner.Root variant="default">
+-        <ComposerBanner.Row>
+-          <ComposerBanner.Icon
+-            className={cn(
+-              taskList.allCompleted
+-                ? "text-success-foreground"
+-                : taskList.runningCount > 0 && props.isWorking
+-                  ? "text-foreground"
+-                  : "text-muted-foreground",
+-            )}
+-          >
+-            {taskList.allCompleted ? (
+-              <CheckCircle2Icon />
+-            ) : taskList.runningCount > 0 && props.isWorking ? (
+-              <Loader2Icon className="animate-spin" />
+-            ) : (
+-              <ListTodoIcon />
+-            )}
+-          </ComposerBanner.Icon>
++      <div className="absolute top-2 right-2 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/pinned-tasks:opacity-100 focus-within:opacity-100">
++        <Button
++          size="icon-xs"
++          variant="ghost"
++          aria-label={gt("Collapse task list")}
++          onClick={() => setExpanded(false)}
++        >
++          <ChevronUpIcon className="size-3.5" />
++        </Button>
++        <Button
++          size="icon-xs"
++          variant="ghost"
++          aria-label={gt("Hide task list")}
++          onClick={() => setDismissedItemId(taskList.itemId)}
++        >
++          <XIcon className="size-3.5" />
++        </Button>
++      </div>
+ 
+-          <ComposerBanner.Content className="min-w-0">
+-            <button
+-              type="button"
+-              aria-expanded={expanded}
+-              onClick={() => setExpanded((current) => !current)}
+-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-start outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++      <div className="max-h-52 space-y-2.5 overflow-y-auto pe-12">
++        {taskList.steps.map((step) => {
++          const isDone = step.status === "completed";
++          const isRunning = step.status === "running";
++          return (
++            <div
++              key={step.id}
++              data-task-step-status={step.status}
++              className="flex items-start gap-2.5 text-sm/5"
+             >
+-              <span className="shrink-0 font-medium tabular-nums text-foreground/90">
+-                {summaryLabel}
++              <span
++                aria-hidden
++                className={cn(
++                  "mt-0.5 flex size-4 shrink-0 items-center justify-center [&>svg]:size-4",
++                  isDone
++                    ? "text-muted-foreground/60"
++                    : isRunning
++                      ? "text-muted-foreground/70"
++                      : "text-muted-foreground/70",
++                )}
++              >
++                {isDone ? (
++                  <CheckCircle2Icon strokeWidth={1.75} />
++                ) : isRunning ? (
++                  props.isWorking ? (
++                    <LoaderCircleIcon
++                      strokeWidth={1.75}
++                      className="animate-spin motion-reduce:animate-none"
++                    />
++                  ) : (
++                    <CircleDotIcon strokeWidth={1.75} />
++                  )
++                ) : (
++                  <CircleDashedIcon strokeWidth={1.75} />
++                )}
+               </span>
+-              {taskList.currentStep ? (
+-                <>
+-                  <ComposerBanner.Separator />
+-                  <span className="min-w-0 truncate text-muted-foreground">
+-                    {taskList.currentStep.text}
+-                  </span>
+-                </>
+-              ) : (
+-                <>
+-                  <ComposerBanner.Separator />
+-                  <span className="min-w-0 truncate text-muted-foreground">
+-                    {gt("All tasks completed")}
+-                  </span>
+-                </>
+-              )}
+-            </button>
+-          </ComposerBanner.Content>
+-
+-          <ComposerBanner.Actions>
+-            <span
+-              aria-hidden
+-              className="hidden h-1 w-10 overflow-hidden rounded-full bg-muted-foreground/20 sm:inline-block"
+-            >
+               <span
+                 className={cn(
+-                  "block h-full rounded-full transition-[width] duration-200",
+-                  taskList.allCompleted ? "bg-success" : "bg-foreground/70",
++                  "min-w-0 wrap-anywhere",
++                  isDone
++                    ? "text-muted-foreground/65 line-through"
++                    : isRunning
++                      ? "text-foreground"
++                      : "text-muted-foreground",
+                 )}
+-                style={{ width: `${progressPercent}%` }}
+-              />
+-            </span>
+-            <Button
+-              size="icon-xs"
+-              variant="ghost"
+-              aria-label={expanded ? gt("Collapse task list") : gt("Expand task list")}
+-              onClick={() => setExpanded((current) => !current)}
+-            >
+-              {expanded ? (
+-                <ChevronUpIcon className="size-3.5" />
+-              ) : (
+-                <ChevronDownIcon className="size-3.5" />
+-              )}
+-            </Button>
+-            <Button
+-              size="icon-xs"
+-              variant="ghost"
+-              aria-label={gt("Hide task list")}
+-              onClick={() => setDismissedItemId(taskList.itemId)}
+-            >
+-              <XIcon className="size-3.5" />
+-            </Button>
+-          </ComposerBanner.Actions>
+-        </ComposerBanner.Row>
+-
+-        {expanded ? (
+-          <ComposerBanner.Scroll className="mt-1 max-h-48 border-t border-border/50 pt-1.5 pb-0.5">
+-            <ComposerBanner.Children>
+-              {taskList.steps.map((step) => {
+-                const isDone = step.status === "completed";
+-                const isRunning = step.status === "running";
+-                return (
+-                  <div
+-                    key={step.id}
+-                    data-task-step-status={step.status}
+-                    className="grid grid-cols-[var(--composer-banner-icon-column)_minmax(0,1fr)] items-start gap-x-1 py-0.5 text-xs/4"
+-                  >
+-                    <span
+-                      aria-hidden
+-                      className={cn(
+-                        "flex w-(--composer-banner-icon-column) items-center justify-center pt-0.5 [&>svg]:size-3",
+-                        isDone
+-                          ? "text-success-foreground/80"
+-                          : isRunning
+-                            ? "text-foreground"
+-                            : "text-muted-foreground/60",
+-                      )}
+-                    >
+-                      {isDone ? (
+-                        <CheckCircle2Icon />
+-                      ) : isRunning ? (
+-                        props.isWorking ? (
+-                          <Loader2Icon className="animate-spin" />
+-                        ) : (
+-                          <CircleDotIcon />
+-                        )
+-                      ) : (
+-                        <CircleIcon />
+-                      )}
+-                    </span>
+-                    <span
+-                      className={cn(
+-                        "min-w-0 wrap-anywhere",
+-                        isDone
+-                          ? "text-muted-foreground/70 line-through"
+-                          : isRunning
+-                            ? "font-medium text-foreground"
+-                            : "text-muted-foreground",
+-                      )}
+-                    >
+-                      {step.text}
+-                    </span>
+-                  </div>
+-                );
+-              })}
+-            </ComposerBanner.Children>
+-          </ComposerBanner.Scroll>
+-        ) : null}
+-      </ComposerBanner.Root>
+-    </ComposerBanner.Attachment>
++              >
++                {step.text}
++              </span>
++            </div>
++          );
++        })}
++      </div>
++    </div>
+   );
+ }
+diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+index 24b9d0ad92..02d03d0abc 100644
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -353,6 +353,9 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
+   const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup } =
+     use(TimelineRowActivityCtx);
+   const compacting = row.compacting === true || isCompacting;
++  if (!isPreparingWorktree && !compacting && !backgroundWorktreeSetup) {
++    return null;
++  }
+   const shimmer = isPreparingWorktree || compacting;
+   const label = isPreparingWorktree ? (
+     <T>Setting up worktree…</T>
+@@ -366,7 +369,7 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
+     <T>Working...</T>
+   );
+   return (
+-    <div className="border-b border-border/60 pb-2 pt-1">
++    <div className="pb-1 pt-1">
+       <div className="flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
+         <span
+           ref={shimmer ? observeVisibleAnimation : undefined}
+-- 
+2.43.0
+

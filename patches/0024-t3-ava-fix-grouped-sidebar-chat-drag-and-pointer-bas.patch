@@ -1,0 +1,668 @@
+From 45c43c087f81fd6b33c64ac246ed2af4bddda222 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:18 +0000
+Subject: [PATCH 24/33] t3-ava: fix grouped sidebar chat drag and pointer-based
+
+---
+ .../Sidebar.folderDrag.browser.test.tsx       | 131 ++++++++++++
+ apps/web/src/components/Sidebar.logic.test.ts |  50 +++++
+ apps/web/src/components/Sidebar.logic.ts      |  51 +++++
+ apps/web/src/components/Sidebar.tsx           | 187 ++++++++++++++++--
+ .../sidebar/SidebarProjectFolderHeader.tsx    |  49 ++---
+ apps/web/test/fakeEnvironment.ts              |   3 +-
+ 6 files changed, 419 insertions(+), 52 deletions(-)
+ create mode 100644 apps/web/src/components/Sidebar.folderDrag.browser.test.tsx
+
+diff --git a/apps/web/src/components/Sidebar.folderDrag.browser.test.tsx b/apps/web/src/components/Sidebar.folderDrag.browser.test.tsx
+new file mode 100644
+index 0000000000..78ab9db61f
+--- /dev/null
++++ b/apps/web/src/components/Sidebar.folderDrag.browser.test.tsx
+@@ -0,0 +1,131 @@
++import { createMemoryHistory } from "@tanstack/react-router";
++import { ProjectId } from "@t3tools/contracts";
++import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
++import type * as Context from "effect/Context";
++import { expect, it, vi } from "vite-plus/test";
++import { page } from "vite-plus/test/browser";
++
++import { AppRoot } from "~/AppRoot";
++import "~/components/ChatView";
++import { __setClientSettingsForTests } from "~/hooks/useSettings";
++import { getRouter } from "~/router";
++import { useUiStateStore } from "~/uiStateStore";
++import {
++  dispatchedCommands,
++  ENVIRONMENT_ID,
++  installFakeEnvironment,
++  threadWithHistory,
++  type FakeDriver,
++} from "../../test/fakeEnvironment";
++import { act, render } from "../../test/render";
++
++vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
++  const [actual, { fakeDriver }, Layer] = await Promise.all([
++    importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
++    import("../../test/fakeEnvironment"),
++    import("effect/Layer"),
++  ]);
++  return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
++});
++
++vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
++  ...(await original()),
++  trackRpcRequestSent: () => {},
++}));
++
++it("reorders chats within a project folder and reorders whole project folders by dragging", async () => {
++  await page.viewport(1400, 900);
++  const secondProjectId = ProjectId.make("project-second");
++  const first = threadWithHistory("alpha", 1);
++  const second = threadWithHistory("beta", 1);
++  const other = { ...threadWithHistory("gamma", 1), projectId: secondProjectId };
++  useUiStateStore.setState({ projectExpandedById: {}, projectOrder: [] });
++  using _environment = installFakeEnvironment([first, second, other], {
++    acceptCommands: true,
++    extraProjects: [{ id: secondProjectId, title: "second-project" }],
++  });
++  __setClientSettingsForTests({
++    ...DEFAULT_CLIENT_SETTINGS,
++    boringSidebarEnabled: true,
++    sidebarProjectSortOrder: "manual",
++    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
++  });
++  const router = getRouter(
++    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${first.id}`] }),
++  );
++  await router.load();
++  await using _app = await render(<AppRoot router={router} />, {
++    router: false,
++  });
++
++  const alphaRow = page.getByTestId("sidebar-row-folder").filter({ hasText: first.title });
++  const betaRow = page.getByTestId("sidebar-row-folder").filter({ hasText: second.title });
++  await expect.element(alphaRow).toBeVisible();
++  await expect.element(betaRow).toBeVisible();
++
++  const pointer = (type: string, x: number, y: number) =>
++    new PointerEvent(type, {
++      bubbles: true,
++      cancelable: true,
++      pointerId: 1,
++      isPrimary: true,
++      button: 0,
++      buttons: type === "pointerup" ? 0 : 1,
++      clientX: x,
++      clientY: y,
++    });
++
++  // 1. Drag a chat inside the first folder onto its sibling and verify live movement + reorder command.
++  const alphaRect = alphaRow.element().getBoundingClientRect();
++  const betaRect = betaRow.element().getBoundingClientRect();
++  await act(() => {
++    betaRow.element().dispatchEvent(pointer("pointerdown", betaRect.x + 20, betaRect.y + 10));
++    document.dispatchEvent(pointer("pointermove", betaRect.x + 20, alphaRect.y + 6));
++  });
++  const betaItem = betaRow.element().closest<HTMLElement>("li[data-thread-item]");
++  await vi.waitFor(() => {
++    expect(betaItem?.style.transform).not.toBe("");
++  });
++  await act(() => {
++    document.dispatchEvent(pointer("pointerup", betaRect.x + 20, alphaRect.y + 6));
++  });
++  await vi.waitFor(() => {
++    expect(
++      dispatchedCommands().some((command) => command.type === "thread.active.reorder"),
++    ).toBe(true);
++  });
++
++  // 2. Drag the first project folder header below the second project folder and verify DOM order flips.
++  const folderButtons = () =>
++    Array.from(
++      document.querySelectorAll<HTMLElement>('li[data-testid="sidebar-project-folder"] > button'),
++    );
++  expect(folderButtons().map((button) => button.textContent?.trim())).toEqual([
++    "render",
++    "second-project",
++  ]);
++  const firstFolderRect = folderButtons()[0]!.getBoundingClientRect();
++  const secondFolderLi = document.querySelectorAll<HTMLElement>(
++    'li[data-testid="sidebar-project-folder"]',
++  )[1]!;
++  const gammaRow = page.getByTestId("sidebar-row-folder").filter({ hasText: other.title });
++  const gammaRect = gammaRow.element().getBoundingClientRect();
++  const dropY = Math.max(secondFolderLi.getBoundingClientRect().bottom, gammaRect.bottom) + 10;
++  await act(() => {
++    folderButtons()[0]!.dispatchEvent(
++      pointer("pointerdown", firstFolderRect.x + 20, firstFolderRect.y + 10),
++    );
++    document.dispatchEvent(pointer("pointermove", firstFolderRect.x + 20, dropY));
++  });
++  await act(() => {
++    document.dispatchEvent(pointer("pointerup", firstFolderRect.x + 20, dropY));
++  });
++  await vi.waitFor(() => {
++    expect(folderButtons().map((button) => button.textContent?.trim())).toEqual([
++      "second-project",
++      "render",
++    ]);
++  });
++  // Dragging must not toggle the folder collapsed.
++  expect(folderButtons()[1]!.getAttribute("aria-expanded")).toBe("true");
++});
+diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
+index 5b9349a3a2..db5686c801 100644
+--- a/apps/web/src/components/Sidebar.logic.test.ts
++++ b/apps/web/src/components/Sidebar.logic.test.ts
+@@ -25,6 +25,7 @@ import {
+   searchSidebarThreads,
+   shouldRecedeSidebarThread,
+   sortInboxThreadsByReturn,
++  resolveFolderDropTarget,
+   resolveSidebarDropTarget,
+   planFolderThreadDrop,
+   planSidebarThreadDrop,
+@@ -1920,3 +1921,52 @@ describe("planFolderThreadDrop", () => {
+     ).toEqual({ kind: "none" });
+   });
+ });
++
++describe("resolveFolderDropTarget", () => {
++  const folders = [
++    { projectKey: "section:One", archived: false, top: 0, bottom: 100 },
++    { projectKey: "section:Two", archived: false, top: 116, bottom: 260 },
++    { projectKey: "section:Three", archived: false, top: 276, bottom: 350 },
++    { projectKey: "archived:Old", archived: true, top: 370, bottom: 410 },
++  ] as const;
++
++  it("places a dragged folder before or after target folders by midpoint", () => {
++    expect(
++      resolveFolderDropTarget({ folders, draggedKey: "section:One", pointerY: 200 }),
++    ).toEqual({
++      targetKey: "section:Three",
++      placement: "before",
++      indicatorY: 268,
++    });
++    expect(
++      resolveFolderDropTarget({ folders, draggedKey: "section:One", pointerY: 340 }),
++    ).toEqual({
++      targetKey: "section:Three",
++      placement: "after",
++      indicatorY: 350,
++    });
++    expect(
++      resolveFolderDropTarget({ folders, draggedKey: "section:Three", pointerY: 20 }),
++    ).toEqual({
++      targetKey: "section:One",
++      placement: "before",
++      indicatorY: 0,
++    });
++    expect(
++      resolveFolderDropTarget({ folders, draggedKey: "section:Three", pointerY: 140 }),
++    ).toEqual({
++      targetKey: "section:Two",
++      placement: "before",
++      indicatorY: 108,
++    });
++  });
++
++  it("returns null for no-op slots or single-folder buckets", () => {
++    expect(
++      resolveFolderDropTarget({ folders, draggedKey: "section:One", pointerY: 120 }),
++    ).toBeNull();
++    expect(
++      resolveFolderDropTarget({ folders, draggedKey: "archived:Old", pointerY: 20 }),
++    ).toBeNull();
++  });
++});
+diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
+index 7f97ea6440..d4e4fcdf4e 100644
+--- a/apps/web/src/components/Sidebar.logic.ts
++++ b/apps/web/src/components/Sidebar.logic.ts
+@@ -559,6 +559,57 @@ export function planFolderThreadDrop(input: {
+   };
+ }
+ 
++export interface SidebarFolderBounds {
++  readonly projectKey: string;
++  readonly archived: boolean;
++  readonly top: number;
++  readonly bottom: number;
++}
++
++export interface SidebarFolderDropTarget {
++  readonly targetKey: string;
++  readonly placement: "before" | "after";
++  readonly indicatorY: number;
++}
++
++export function resolveFolderDropTarget(input: {
++  readonly folders: readonly SidebarFolderBounds[];
++  readonly draggedKey: string;
++  readonly pointerY: number;
++}): SidebarFolderDropTarget | null {
++  const dragged = input.folders.find((folder) => folder.projectKey === input.draggedKey);
++  if (dragged === undefined) return null;
++  const sameBucket = input.folders.filter((folder) => folder.archived === dragged.archived);
++  if (sameBucket.length < 2) return null;
++  const draggedIndex = sameBucket.findIndex((folder) => folder.projectKey === input.draggedKey);
++  if (draggedIndex === -1) return null;
++
++  let slot = sameBucket.length;
++  for (let index = 0; index < sameBucket.length; index += 1) {
++    const folder = sameBucket[index]!;
++    if (input.pointerY < (folder.top + folder.bottom) / 2) {
++      slot = index;
++      break;
++    }
++  }
++  if (slot === draggedIndex || slot === draggedIndex + 1) return null;
++  if (slot < sameBucket.length) {
++    const target = sameBucket[slot]!;
++    const previous = slot > 0 ? sameBucket[slot - 1] : undefined;
++    return {
++      targetKey: target.projectKey,
++      placement: "before",
++      indicatorY: previous ? (previous.bottom + target.top) / 2 : target.top,
++    };
++  }
++  const last = sameBucket[sameBucket.length - 1]!;
++  return {
++    targetKey: last.projectKey,
++    placement: "after",
++    indicatorY: last.bottom,
++  };
++}
++
+ export function applySidebarThreadDrop<
+   T extends Pick<
+     SidebarThreadSummary,
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index e28bcc3d58..6b2d37dd0a 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -137,7 +137,7 @@ import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
+ import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
+ import { registerSettleAndAdvance } from "../settleAndAdvance";
+ import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+-import { useClientSettings } from "../hooks/useSettings";
++import { persistClientSettingsPatch, useClientSettings } from "../hooks/useSettings";
+ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
+ import { useLocalStorage } from "../hooks/useLocalStorage";
+ import { useNowMinute } from "../hooks/useNowMinute";
+@@ -199,6 +199,7 @@ import {
+   planSidebarThreadDrop,
+   reduceSidebarProjectScopeMenuState,
+   resolveAdjacentThreadId,
++  resolveFolderDropTarget,
+   resolveSidebarSweepKeys,
+   resolveSidebarDropTarget,
+   resolveSidebarDropVerb,
+@@ -217,6 +218,8 @@ import {
+   useSnoozeWakeClock,
+   threadShortcutContext,
+   useThreadJumpHintsVisible,
++  type SidebarFolderBounds,
++  type SidebarFolderDropTarget,
+   type SidebarListItem,
+   type SidebarSection,
+ } from "./Sidebar.logic";
+@@ -1284,9 +1287,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     const target = entry?.targetProject ?? group;
+     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
+   });
++  const [folderDrag, setFolderDrag] = useState<{
++    readonly draggedKey: string;
++    readonly label: string;
++    readonly pointerX: number;
++    readonly pointerY: number;
++    readonly indicatorLeft: number;
++    readonly indicatorWidth: number;
++    readonly target: SidebarFolderDropTarget | null;
++  } | null>(null);
+   const projectSortOrder = useClientSettings((s) => s.sidebarProjectSortOrder);
+   const hasManualProjectOrder = useUiStateStore((store) => store.projectOrder.length > 0);
+-  const reorderProjects = useUiStateStore((store) => store.reorderProjects);
++  const setProjectOrder = useUiStateStore((store) => store.setProjectOrder);
+   const openFolderGroups =
+     projectSortOrder === "manual" && hasManualProjectOrder
+       ? projectGroups.filter((project) => !project.archived)
+@@ -1298,14 +1310,132 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const projectFolderOrderKeys = (group: SidebarProjectSnapshot) =>
+     group.memberProjects.map((member) => member.physicalProjectKey);
+   const reorderProjectFolder = useStableCallback(
+-    (draggedProjectKey: string, target: SidebarProjectSnapshot) => {
++    (
++      draggedProjectKey: string,
++      targetProjectKey: string,
++      placement: "before" | "after" = "before",
++    ) => {
+       const dragged = allFolderGroups.find((group) => group.projectKey === draggedProjectKey);
+-      if (dragged === undefined || dragged.archived !== target.archived) return;
+-      reorderProjects(
+-        allFolderGroups.flatMap(projectFolderOrderKeys),
+-        projectFolderOrderKeys(dragged),
+-        projectFolderOrderKeys(target),
++      const target = allFolderGroups.find((group) => group.projectKey === targetProjectKey);
++      if (dragged === undefined || target === undefined || dragged.archived !== target.archived) {
++        return;
++      }
++      if (dragged.projectKey === target.projectKey) return;
++      if (projectSortOrder !== "manual") {
++        void persistClientSettingsPatch({ sidebarProjectSortOrder: "manual" });
++      }
++      const orderedGroups = allFolderGroups.filter(
++        (group) => group.projectKey !== dragged.projectKey,
+       );
++      const targetIndex = orderedGroups.findIndex((group) => group.projectKey === target.projectKey);
++      if (targetIndex < 0) return;
++      const insertIndex = placement === "after" ? targetIndex + 1 : targetIndex;
++      orderedGroups.splice(insertIndex, 0, dragged);
++      const nextOrder = orderedGroups.flatMap(projectFolderOrderKeys);
++      const seen = new Set(nextOrder);
++      const preserved = useUiStateStore.getState().projectOrder.filter((key) => !seen.has(key));
++      setProjectOrder([...nextOrder, ...preserved]);
++    },
++  );
++  const startProjectFolderDrag = useStableCallback(
++    (group: SidebarProjectSnapshot, event: PointerEvent) => {
++      const list = threadListRef.current;
++      if (!list) return;
++      let latestTarget: SidebarFolderDropTarget | null = null;
++      const measureFolders = (): SidebarFolderBounds[] => {
++        const bounds: SidebarFolderBounds[] = [];
++        let current: {
++          projectKey: string;
++          archived: boolean;
++          top: number;
++          bottom: number;
++        } | null = null;
++        for (const child of list.children) {
++          if (!(child instanceof HTMLElement)) continue;
++          if (child.dataset.testid === "sidebar-project-folder") {
++            const projectKey = child.dataset.folderProjectKey;
++            if (!projectKey) {
++              current = null;
++              continue;
++            }
++            const rect = child.getBoundingClientRect();
++            current = {
++              projectKey,
++              archived: child.dataset.folderArchived === "true",
++              top: rect.top,
++              bottom: rect.bottom,
++            };
++            bounds.push(current);
++          } else if (child.dataset.threadItem !== undefined && current !== null) {
++            const rect = child.getBoundingClientRect();
++            current.bottom = Math.max(current.bottom, rect.bottom);
++          } else {
++            current = null;
++          }
++        }
++        return bounds;
++      };
++      const updateAt = (point: { x: number; y: number }) => {
++        const viewport = list.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
++        if (viewport) {
++          const vpRect = viewport.getBoundingClientRect();
++          const edge = 44;
++          if (point.y < vpRect.top + edge) {
++            viewport.scrollTop -= Math.max(
++              4,
++              Math.round(((vpRect.top + edge - point.y) / edge) * 16),
++            );
++          } else if (point.y > vpRect.bottom - edge) {
++            viewport.scrollTop += Math.max(
++              4,
++              Math.round(((point.y - (vpRect.bottom - edge)) / edge) * 16),
++            );
++          }
++        }
++        const listRect = list.getBoundingClientRect();
++        latestTarget = resolveFolderDropTarget({
++          folders: measureFolders(),
++          draggedKey: group.projectKey,
++          pointerY: point.y,
++        });
++        setFolderDrag({
++          draggedKey: group.projectKey,
++          label: group.displayName,
++          pointerX: point.x,
++          pointerY: point.y,
++          indicatorLeft: listRect.left + 6,
++          indicatorWidth: Math.max(0, listRect.width - 12),
++          target: latestTarget,
++        });
++      };
++      dragSensorRef.current = new SidebarPointerSensor({
++        active: group.projectKey,
++        event,
++        options: {
++          distance: SIDEBAR_DRAG_DISTANCE,
++          onAttach: () => {},
++          onFinish: (started) => {
++            dragSensorRef.current = null;
++            if (started) {
++              listMotionRef.current?.release();
++              setFolderDrag(null);
++            }
++          },
++        },
++        onPending: () => {},
++        onStart: (point) => {
++          listMotionRef.current?.suspend();
++          updateAt(point);
++        },
++        onMove: updateAt,
++        onEnd: () => {
++          if (latestTarget !== null) {
++            reorderProjectFolder(group.projectKey, latestTarget.targetKey, latestTarget.placement);
++          }
++        },
++        onCancel: () => {},
++        onAbort: () => {},
++      });
+     },
+   );
+   const handleProjectFolderContextMenu = useStableCallback(
+@@ -1807,11 +1937,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     };
+   };
+ 
+-  // Folder rows only drag out to the composer; folders own their order, so nothing drops in the list.
++  // Folder rows reorder inside their own folder while inside the sidebar list,
++  // and switch to context drag when dragged out to the composer.
+   const isContextDrag =
+-    projectFolders !== null ||
+     dragState?.contextDrag === true ||
+-    dragState?.activeSection === "working";
++    dragState?.activeSection === "working" ||
++    (projectFolders !== null && dragState !== null && dragState.activeSection !== "active");
+   const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
+   const finishThreadDrag = (started: boolean) => {
+     dragSensorRef.current = null;
+@@ -2109,7 +2240,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     routeDraftIdForRows ?? "",
+   ].join("\0");
+   const listMotionAnimate =
+-    dragState === null && sidebarListItems.length + visibleDraftSessionCount > 0;
++    dragState === null &&
++    folderDrag === null &&
++    sidebarListItems.length + visibleDraftSessionCount > 0;
+   // Cache on both fields so layout-key changes trigger the effect even when animate is unchanged.
+   const listMotionPass = { layoutKey: listMotionLayoutKey, animate: listMotionAnimate };
+   const shelfExpansionKey = [workingShelfExpanded, snoozedShelfExpanded, settledShelfExpanded].join(
+@@ -3718,9 +3851,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                               onToggle={toggleProjectFolder}
+                               onNewThread={startThreadInProjectFolder}
+                               onContextMenu={handleProjectFolderContextMenu}
+-                              onReorder={
+-                                projectSortOrder === "manual" ? reorderProjectFolder : undefined
+-                              }
++                              onDragStart={startProjectFolderDrag}
++                              isDragging={folderDrag?.draggedKey === folder.group.projectKey}
+                               quietRows={quietSidebarRows}
+                             />,
+                           );
+@@ -3881,6 +4013,31 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+               </SortableContext>
+             </DndContext>
+           ) : null}
++          {folderDrag !== null ? (
++            <>
++              {folderDrag.target !== null ? (
++                <div
++                  aria-hidden
++                  style={{
++                    left: folderDrag.indicatorLeft,
++                    width: folderDrag.indicatorWidth,
++                    top: folderDrag.target.indicatorY,
++                  }}
++                  className="pointer-events-none fixed z-40 h-0.5 rounded-full bg-primary"
++                />
++              ) : null}
++              <div
++                aria-hidden
++                style={{
++                  left: folderDrag.pointerX + 12,
++                  top: folderDrag.pointerY + 12,
++                }}
++                className="pointer-events-none fixed z-50 rounded-md border border-sidebar-border bg-sidebar px-2.5 py-1 text-xs font-medium text-sidebar-foreground shadow-lg"
++              >
++                {folderDrag.label}
++              </div>
++            </>
++          ) : null}
+         </SidebarGroup>
+       </SidebarContent>
+       <SidebarChromeFooter />
+diff --git a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+index e5915ed011..99dfbd204e 100644
+--- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+@@ -3,7 +3,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
+ import type { ContextMenuSource } from "@t3tools/contracts";
+ import { ChevronDownIcon, SquarePenIcon } from "lucide-react";
+ import { msg, T, useGT, useMessages, Var } from "gt-react";
+-import { memo, useState, type DragEvent } from "react";
++import { memo } from "react";
+ 
+ import { cn } from "~/lib/utils";
+ import { contextMenuSourceOf } from "../../contextMenuSource";
+@@ -28,8 +28,6 @@ const FOLDER_DOT_LABEL = {
+   working: msg(", working", { $context: "project folder status, read after its name" }),
+ } as const;
+ 
+-const PROJECT_FOLDER_DRAG_TYPE = "application/x-t3-project-folder";
+-
+ /** The folder's sidebar tree row; its thread rows name it as their parent. */
+ export function sidebarFolderRowId(projectKey: string) {
+   return `folder:${projectKey}`;
+@@ -51,20 +49,18 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+     position: { x: number; y: number },
+     source: ContextMenuSource,
+   ) => void;
+-  /** Set when project order is manual: a folder dropped on this one moves next to it. */
+-  onReorder?: ((draggedProjectKey: string, target: SidebarProjectSnapshot) => void) | undefined;
++  /** Starts pointer-based folder reordering when the user drags this header. */
++  onDragStart?: ((group: SidebarProjectSnapshot, event: PointerEvent) => void) | undefined;
++  /** True while this folder is being dragged. */
++  isDragging?: boolean | undefined;
+   /** Hide project icons and quiet Done/Working indicators. */
+   quietRows?: boolean | undefined;
+ }) {
+   const gt = useGT();
+   const m = useMessages();
+-  const { group, collapsed, hiddenThreads, quietRows = false } = props;
++  const { group, collapsed, hiddenThreads, isDragging = false, quietRows = false } = props;
+   const rowId = sidebarFolderRowId(group.projectKey);
+   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+-  const [isDropTarget, setIsDropTarget] = useState(false);
+-  const reorderable = props.onReorder !== undefined;
+-  const acceptsFolderDrop = (event: DragEvent) =>
+-    reorderable && event.dataTransfer.types.includes(PROJECT_FOLDER_DRAG_TYPE);
+   const rawDot = collapsed
+     ? resolveSidebarFolderDot(
+         hiddenThreads.map((thread) => ({
+@@ -91,39 +87,20 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+   return (
+     <li
+       data-testid="sidebar-project-folder"
++      data-folder-project-key={group.projectKey}
++      data-folder-archived={group.archived ? "true" : "false"}
+       className={cn(
+         "group/project-folder relative list-none first:mt-0",
+         quietRows ? "mt-4" : "mt-2",
+       )}
+-      onDragOver={(event) => {
+-        if (!acceptsFolderDrop(event)) return;
+-        event.preventDefault();
+-        event.dataTransfer.dropEffect = "move";
+-        setIsDropTarget(true);
+-      }}
+-      onDragLeave={(event) => {
+-        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+-        setIsDropTarget(false);
+-      }}
+-      onDrop={(event) => {
+-        if (!acceptsFolderDrop(event)) return;
+-        event.preventDefault();
+-        setIsDropTarget(false);
+-        const draggedProjectKey = event.dataTransfer.getData(PROJECT_FOLDER_DRAG_TYPE);
+-        if (draggedProjectKey !== "" && draggedProjectKey !== group.projectKey) {
+-          props.onReorder?.(draggedProjectKey, group);
+-        }
+-      }}
+     >
+       <button
+         type="button"
+         data-sidebar-row={rowId}
+         aria-expanded={!collapsed}
+-        draggable={reorderable}
+-        onDragStart={(event) => {
+-          if (!reorderable) return;
+-          event.dataTransfer.setData(PROJECT_FOLDER_DRAG_TYPE, group.projectKey);
+-          event.dataTransfer.effectAllowed = "move";
++        onPointerDown={(event) => {
++          if (!event.isPrimary || event.button !== 0) return;
++          props.onDragStart?.(group, event.nativeEvent);
+         }}
+         onClick={() => props.onToggle(group)}
+         onContextMenu={(event) => {
+@@ -135,9 +112,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+           );
+         }}
+         className={cn(
+-          "flex w-full cursor-pointer items-center rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++          "flex w-full cursor-pointer select-none items-center rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+           quietRows ? "h-7 gap-1.5" : "h-8 gap-2.5",
+-          isDropTarget && "ring-1 ring-inset ring-primary/70",
++          isDragging && "bg-sidebar-row-active/60 opacity-60",
+         )}
+       >
+         {quietRows ? null : <ProjectFavicon project={group} className="size-4 shrink-0" />}
+diff --git a/apps/web/test/fakeEnvironment.ts b/apps/web/test/fakeEnvironment.ts
+index 969553bbd4..94fe23527d 100644
+--- a/apps/web/test/fakeEnvironment.ts
++++ b/apps/web/test/fakeEnvironment.ts
+@@ -237,6 +237,7 @@ export interface FakeThread {
+   /** Makes this an older settled thread the shell leaves out; only its family read returns it. */
+   readonly olderSettled?: true;
+   readonly id: ThreadId;
++  readonly projectId?: ProjectId;
+   readonly title: string;
+   /** Defaults to GPT-5.4 on Codex. */
+   readonly modelSelection?: ModelSelection;
+@@ -324,7 +325,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
+   const modelSelection = thread.modelSelection ?? MODEL;
+   return {
+     id: thread.id,
+-    projectId: PROJECT_ID,
++    projectId: thread.projectId ?? PROJECT_ID,
+     title: thread.title,
+     providerInstanceId: modelSelection.instanceId,
+     modelSelection,
+-- 
+2.43.0
+

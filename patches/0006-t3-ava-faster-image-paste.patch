@@ -1,0 +1,415 @@
+From 65daeb820056828f3dbdf7d5038d7a31d94066bc Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:13 +0000
+Subject: [PATCH 06/33] t3-ava: faster image paste
+
+---
+ .../chat/useComposerAttachmentIntake.ts       |  74 +++++++------
+ apps/web/src/lib/imageCanvas.ts               |  17 ++-
+ apps/web/src/lib/imageCompression.test.ts     |  53 +++++++--
+ apps/web/src/lib/imageCompression.ts          | 102 +++++++++++++++---
+ apps/web/src/lib/imageCompression.worker.ts   |  29 ++++-
+ 5 files changed, 218 insertions(+), 57 deletions(-)
+
+diff --git a/apps/web/src/components/chat/useComposerAttachmentIntake.ts b/apps/web/src/components/chat/useComposerAttachmentIntake.ts
+index 08b362b866..22128b33c1 100644
+--- a/apps/web/src/components/chat/useComposerAttachmentIntake.ts
++++ b/apps/web/src/components/chat/useComposerAttachmentIntake.ts
+@@ -288,40 +288,48 @@ export function useComposerAttachmentIntake(input: {
+     const pendingInsertion = imageAttachmentsGetChips
+       ? composerEditorRef.current?.captureAttachmentInsertion()
+       : undefined;
+-    for (const image of preparingImages) {
+-      const { id, file } = image;
+-      const movedThread = movedPreparingImageThread(image);
+-      // Removed from the strip while an earlier image was compressing.
+-      if (
+-        !isPreparingComposerImage(
+-          movedThread ? composerTargetKey(movedThread) : attachmentTargetKey,
+-          id,
++    const preparedEntries = await Promise.all(
++      preparingImages.map(async (image) => {
++        const { id, file } = image;
++        const movedThread = movedPreparingImageThread(image);
++        // Removed from the strip before preparation started.
++        if (
++          !isPreparingComposerImage(
++            movedThread ? composerTargetKey(movedThread) : attachmentTargetKey,
++            id,
++          )
+         )
+-      )
+-        continue;
+-      // A rejection must still reach the cleanup below: a leaked
+-      // placeholder would block sending from this draft for good.
+-      const result = await prepareImageForAttachment(
+-        file,
+-        PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+-      ).catch(() => ({ ok: false, reason: "unreadable" }) as const);
+-      if (!result.ok) {
+-        compressionErrors.set(
+-          id,
+-          result.reason === "unreadable"
+-            ? m(msg("''{name}'' could not be read as an image.", { name: file.name }))
+-            : m(
+-                msg("''{name}'' is too large to attach, even after compression.", {
+-                  name: file.name,
+-                }),
+-              ),
+-        );
+-        continue;
+-      }
+-      await inheritComposerImageThumbnail(file, result.file);
+-      await readComposerImageBytes(result.file);
+-      rememberComposerImageSource(file, result.file);
+-      compressed.push({ id, file: result.file });
++          return null;
++        // A rejection must still reach the cleanup below: a leaked
++        // placeholder would block sending from this draft for good.
++        const result = await prepareImageForAttachment(file, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES, {
++          withThumbnail: true,
++        }).catch(() => ({ ok: false, reason: "unreadable" }) as const);
++        if (!result.ok) {
++          return {
++            id,
++            error:
++              result.reason === "unreadable"
++                ? m(msg("''{name}'' could not be read as an image.", { name: file.name }))
++                : m(
++                    msg("''{name}'' is too large to attach, even after compression.", {
++                      name: file.name,
++                    }),
++                  ),
++          } as const;
++        }
++        await Promise.all([
++          inheritComposerImageThumbnail(file, result.file),
++          readComposerImageBytes(result.file),
++        ]);
++        rememberComposerImageSource(file, result.file);
++        return { id, file: result.file } as const;
++      }),
++    );
++    for (const entry of preparedEntries) {
++      if (!entry) continue;
++      if ("error" in entry) compressionErrors.set(entry.id, entry.error);
++      else compressed.push(entry);
+     }
+     pendingInsertion?.dispose();
+     const movedThread = preparingImages.map(movedPreparingImageThread).find(Boolean);
+diff --git a/apps/web/src/lib/imageCanvas.ts b/apps/web/src/lib/imageCanvas.ts
+index 145a97341b..a3f066ddf1 100644
+--- a/apps/web/src/lib/imageCanvas.ts
++++ b/apps/web/src/lib/imageCanvas.ts
+@@ -200,7 +200,8 @@ export async function fitImageToMaxEdge(
+   mimeType: string,
+   quality: number,
+   encode: EncodeCanvas,
+-): Promise<{ blob: Blob; imageSize: ImageSize } | null> {
++  options?: { readonly includeThumbnail?: boolean },
++): Promise<{ blob: Blob; imageSize: ImageSize; thumbnailBlob?: Blob | null } | null> {
+   const header = readImageDimensions(
+     new Uint8Array(await file.slice(0, IMAGE_DIMENSIONS_HEADER_BYTES).arrayBuffer()),
+   );
+@@ -214,7 +215,19 @@ export async function fitImageToMaxEdge(
+     if (!target) return null;
+     target.context.imageSmoothingQuality = "high";
+     target.context.drawImage(bitmap, 0, 0, imageSize.width, imageSize.height);
+-    const blob = await encode(target.canvas, colorSpace, quality, mimeType);
++    const encodeFitted = async () =>
++      mimeType === "image/png"
++        ? ((await encode(target.canvas, colorSpace, quality, "image/webp")) ??
++          (await encode(target.canvas, colorSpace, quality, mimeType)))
++        : encode(target.canvas, colorSpace, quality, mimeType);
++    if (options?.includeThumbnail) {
++      const [blob, thumbnailBlob] = await Promise.all([
++        encodeFitted(),
++        renderThumbnailFromBitmap(bitmap, colorSpace, encode).catch(() => null),
++      ]);
++      return blob ? { blob, imageSize, thumbnailBlob } : null;
++    }
++    const blob = await encodeFitted();
+     return blob ? { blob, imageSize } : null;
+   } finally {
+     bitmap.close();
+diff --git a/apps/web/src/lib/imageCompression.test.ts b/apps/web/src/lib/imageCompression.test.ts
+index 87ede29ea5..0455d01d60 100644
+--- a/apps/web/src/lib/imageCompression.test.ts
++++ b/apps/web/src/lib/imageCompression.test.ts
+@@ -436,7 +436,12 @@ describe("attachment max edge", () => {
+   const image = (header: number[], name: string, type: string) =>
+     new File([new Uint8Array([...header, ...new Uint8Array(2048).fill(7)])], name, { type });
+ 
+-  function stubDecoder(bitmapSize: { width: number; height: number }) {
++  function stubDecoder(
++    bitmapSize: { width: number; height: number },
++    options?: {
++      convertToBlob?: (encodeOptions: { type: string; quality: number }) => Promise<Blob>;
++    },
++  ) {
+     const decode = vi.fn(async () => ({ ...bitmapSize, close: vi.fn() }));
+     const canvases: Array<{ width: number; height: number }> = [];
+     const encodes: Array<{ type: string; quality: number }> = [];
+@@ -451,16 +456,19 @@ describe("attachment max edge", () => {
+         getContext() {
+           return { fillRect, drawImage: vi.fn() };
+         }
+-        async convertToBlob(options: { type: string; quality: number }) {
+-          encodes.push(options);
+-          return new Blob([new Uint8Array(500_000)], { type: options.type });
++        async convertToBlob(encodeOptions: { type: string; quality: number }) {
++          encodes.push(encodeOptions);
++          if (options?.convertToBlob) {
++            return options.convertToBlob(encodeOptions);
++          }
++          return new Blob([new Uint8Array(500_000)], { type: encodeOptions.type });
+         }
+       },
+     );
+     return { decode, canvases, encodes, fillRect };
+   }
+ 
+-  it("scales a large PNG screenshot under the byte cap to 2000px and keeps it a PNG", async () => {
++  it("scales a large PNG screenshot under the byte cap to 2000px and encodes it as WebP", async () => {
+     const { decode, canvases, encodes, fillRect } = stubDecoder({ width: 3024, height: 1964 });
+     const original = image(pngHeader(3024, 1964), "shot.png", "image/png");
+ 
+@@ -468,14 +476,47 @@ describe("attachment max edge", () => {
+ 
+     expect(decode).toHaveBeenCalledExactlyOnceWith(original, { imageOrientation: "from-image" });
+     expect(canvases).toEqual([{ width: 2000, height: 1299 }]);
+-    expect(encodes.map(({ type }) => type)).toEqual(["image/png"]);
++    expect(encodes).toEqual([{ type: "image/webp", quality: 0.92 }]);
+     expect(fillRect).not.toHaveBeenCalled();
+     expect(result.ok && result.recompressed).toBe(true);
+     expect(result.ok && result.imageSize).toEqual({ width: 2000, height: 1299 });
++    expect(result.ok && result.file.name).toBe("shot.webp");
++    expect(result.ok && result.file.type).toBe("image/webp");
++  });
++
++  it("falls back to PNG when WebP encoding is unavailable for a downscaled PNG", async () => {
++    const { encodes } = stubDecoder(
++      { width: 3024, height: 1964 },
++      {
++        convertToBlob: async ({ type }) =>
++          new Blob([new Uint8Array(500_000)], {
++            type: type === "image/webp" ? "image/png" : type,
++          }),
++      },
++    );
++    const original = image(pngHeader(3024, 1964), "shot.png", "image/png");
++
++    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
++
++    expect(encodes.map(({ type }) => type)).toEqual(["image/webp", "image/png"]);
+     expect(result.ok && result.file.name).toBe("shot.png");
+     expect(result.ok && result.file.type).toBe("image/png");
+   });
+ 
++  it("reuses the single downscale decode for the composer thumbnail when requested", async () => {
++    const { decode } = stubDecoder({ width: 3024, height: 1964 });
++    const original = image(pngHeader(3024, 1964), "shot.png", "image/png");
++
++    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024, {
++      withThumbnail: true,
++    });
++    const thumbnail = await createComposerImageThumbnail(original);
++
++    expect(decode).toHaveBeenCalledTimes(1);
++    expect(thumbnail).toMatch(/^data:image\/png;base64,/);
++    expect(result.ok && readComposerImageThumbnail(result.file)).toBe(thumbnail);
++  });
++
+   it("scales a rotated JPEG by its displayed size and keeps it a JPEG", async () => {
+     const { canvases, encodes } = stubDecoder({ width: 3024, height: 4032 });
+     const original = image(jpegHeader(4032, 3024), "photo.jpg", "image/jpeg");
+diff --git a/apps/web/src/lib/imageCompression.ts b/apps/web/src/lib/imageCompression.ts
+index e63d9800de..a936871141 100644
+--- a/apps/web/src/lib/imageCompression.ts
++++ b/apps/web/src/lib/imageCompression.ts
+@@ -470,22 +470,86 @@ export async function compressImageForStash(
+ 
+ async function fitImageFileToMaxEdge(
+   file: File,
++  options?: { readonly includeThumbnail?: boolean },
+ ): Promise<{ file: File; imageSize: ImageSize } | null> {
+   const mimeType = downscalableImageMimeType(file.type);
+   if (!mimeType || !canRecompress() || file.size > MAX_COMPRESSIBLE_SOURCE_BYTES) return null;
++  const includeThumbnail = Boolean(options?.includeThumbnail) && !composerThumbnails.has(file);
++  let resolveSharedThumbnail: ((value: string | null | Promise<string | null>) => void) | null =
++    null;
++  if (includeThumbnail) {
++    const sharedThumbnail = new Promise<string | null>((resolve) => {
++      resolveSharedThumbnail = resolve;
++    });
++    cacheComposerImageThumbnail(file, sharedThumbnail);
++  }
++  let resolvedThumbnail = false;
++  const finishSharedThumbnail = (value: string | null | Promise<string | null>) => {
++    if (!resolveSharedThumbnail || resolvedThumbnail) return;
++    resolvedThumbnail = true;
++    resolveSharedThumbnail(value);
++  };
+   try {
+-    const fitted =
+-      (await runInImageWorker({ kind: "fit", file, mimeType, quality: QUALITY_STEPS[0] })) ??
+-      ({ value: await fitImageToMaxEdge(file, mimeType, QUALITY_STEPS[0], encodeCanvas) } as const);
+-    if (!fitted.value) return null;
+-    return {
+-      file: new File([fitted.value.blob], file.name, {
+-        type: mimeType,
++    const workerResult = await runInImageWorker({
++      kind: "fit",
++      file,
++      mimeType,
++      quality: QUALITY_STEPS[0],
++      includeThumbnail,
++    });
++    let fitted: { blob: Blob; imageSize: ImageSize; thumbnailDataUrl?: string | null } | null;
++    if (workerResult) {
++      fitted = workerResult.value;
++    } else {
++      const localFitted = await fitImageToMaxEdge(file, mimeType, QUALITY_STEPS[0], encodeCanvas, {
++        includeThumbnail,
++      });
++      fitted = localFitted
++        ? {
++            blob: localFitted.blob,
++            imageSize: localFitted.imageSize,
++            ...(includeThumbnail
++              ? {
++                  thumbnailDataUrl: localFitted.thumbnailBlob
++                    ? await readFileAsDataUrl(localFitted.thumbnailBlob).catch(() => null)
++                    : null,
++                }
++              : {}),
++          }
++        : null;
++    }
++    if (!fitted) {
++      finishSharedThumbnail(renderComposerImageThumbnail(file));
++      return null;
++    }
++    const resolvedMimeType = fitted.blob.type || mimeType;
++    const fittedFile = new File(
++      [fitted.blob],
++      resolvedMimeType === file.type
++        ? file.name
++        : fileNameForMimeType(file.name || "image", resolvedMimeType),
++      {
++        type: resolvedMimeType,
+         lastModified: file.lastModified,
+-      }),
+-      imageSize: fitted.value.imageSize,
++      },
++    );
++    if (includeThumbnail) {
++      const thumbnailSrc = fitted.thumbnailDataUrl ?? null;
++      if (thumbnailSrc !== null) {
++        settledComposerThumbnails.set(file, thumbnailSrc);
++        cacheComposerImageThumbnail(fittedFile, Promise.resolve(thumbnailSrc));
++        settledComposerThumbnails.set(fittedFile, thumbnailSrc);
++        finishSharedThumbnail(thumbnailSrc);
++      } else {
++        finishSharedThumbnail(renderComposerImageThumbnail(file));
++      }
++    }
++    return {
++      file: fittedFile,
++      imageSize: fitted.imageSize,
+     };
+   } catch {
++    finishSharedThumbnail(renderComposerImageThumbnail(file));
+     return null;
+   }
+ }
+@@ -493,9 +557,16 @@ async function fitImageFileToMaxEdge(
+ export async function compressImageToByteLimit(
+   file: File,
+   maxBytes: number,
+-  options?: { preferredMimeType?: "image/jpeg"; sourceSizeBytes?: number },
++  options?: {
++    preferredMimeType?: "image/jpeg";
++    sourceSizeBytes?: number;
++    withThumbnail?: boolean;
++  },
+ ): Promise<CompressImageFileResult> {
+-  const fitted = await fitImageFileToMaxEdge(file);
++  const fitted = await fitImageFileToMaxEdge(
++    file,
++    options?.withThumbnail ? { includeThumbnail: true } : undefined,
++  );
+   if (fitted && fitted.file.size <= maxBytes) {
+     return { ok: true, file: fitted.file, recompressed: true, imageSize: fitted.imageSize };
+   }
+@@ -623,8 +694,15 @@ async function convertHeicImage(
+ export async function prepareImageForAttachment(
+   file: File,
+   maxBytes: number,
++  options?: { readonly withThumbnail?: boolean },
+ ): Promise<CompressImageFileResult> {
+-  if (!isHeicImageFile(file)) return compressImageToByteLimit(file, maxBytes);
++  if (!isHeicImageFile(file)) {
++    return compressImageToByteLimit(
++      file,
++      maxBytes,
++      options?.withThumbnail ? { withThumbnail: true } : undefined,
++    );
++  }
+   const prepared = await prepareHeicImage(file).image;
+   if (!prepared.ok || prepared.file.size <= maxBytes) return prepared;
+   const result = await compressImageToByteLimit(prepared.file, maxBytes, {
+diff --git a/apps/web/src/lib/imageCompression.worker.ts b/apps/web/src/lib/imageCompression.worker.ts
+index 96c3bcdbf7..5429dbed31 100644
+--- a/apps/web/src/lib/imageCompression.worker.ts
++++ b/apps/web/src/lib/imageCompression.worker.ts
+@@ -13,12 +13,18 @@ export type ImageWorkerTask =
+       mimeType: string;
+       quality: number;
+     }
+-  | { kind: "fit"; file: Blob; mimeType: string; quality: number }
++  | {
++      kind: "fit";
++      file: Blob;
++      mimeType: string;
++      quality: number;
++      includeThumbnail?: boolean;
++    }
+   | { kind: "thumbnail"; file: Blob };
+ 
+ export interface ImageWorkerResults {
+   encode: Blob | null;
+-  fit: { blob: Blob; imageSize: ImageSize } | null;
++  fit: { blob: Blob; imageSize: ImageSize; thumbnailDataUrl?: string | null } | null;
+   thumbnail: string | null;
+ }
+ 
+@@ -54,8 +60,23 @@ async function run(task: ImageWorkerTask): Promise<ImageWorkerResults[ImageWorke
+   switch (task.kind) {
+     case "encode":
+       return encodeBitmap(task);
+-    case "fit":
+-      return fitImageToMaxEdge(task.file, task.mimeType, task.quality, encodeCanvasOnThisThread);
++    case "fit": {
++      const fitted = await fitImageToMaxEdge(
++        task.file,
++        task.mimeType,
++        task.quality,
++        encodeCanvasOnThisThread,
++        task.includeThumbnail ? { includeThumbnail: true } : undefined,
++      );
++      if (!fitted) return null;
++      if (!task.includeThumbnail) {
++        return { blob: fitted.blob, imageSize: fitted.imageSize };
++      }
++      const thumbnailDataUrl = fitted.thumbnailBlob
++        ? await readAsDataUrl(fitted.thumbnailBlob).catch(() => null)
++        : null;
++      return { blob: fitted.blob, imageSize: fitted.imageSize, thumbnailDataUrl };
++    }
+     case "thumbnail": {
+       const blob = await renderThumbnail(task.file, encodeCanvasOnThisThread);
+       return blob ? readAsDataUrl(blob) : null;
+-- 
+2.43.0
+

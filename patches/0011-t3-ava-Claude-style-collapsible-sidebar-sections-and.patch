@@ -1,0 +1,342 @@
+From 1775e748d09e9dc0052360735adededc572bf6dd Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:14 +0000
+Subject: [PATCH 11/33] t3-ava: Claude-style collapsible sidebar sections and
+
+---
+ apps/web/src/components/Sidebar.logic.test.ts | 11 +++
+ apps/web/src/components/Sidebar.logic.ts      |  3 +
+ apps/web/src/components/Sidebar.tsx           |  9 +-
+ .../sidebar/SidebarProjectFolderHeader.tsx    | 58 ++++++++---
+ .../components/sidebar/SidebarThreadRow.tsx   | 98 +++++++++++++------
+ packages/contracts/src/settings.ts            |  2 +-
+ 6 files changed, 129 insertions(+), 52 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
+index b1895db1b4..5b9349a3a2 100644
+--- a/apps/web/src/components/Sidebar.logic.test.ts
++++ b/apps/web/src/components/Sidebar.logic.test.ts
+@@ -1671,6 +1671,17 @@ describe("sidebarFolderExpansionKeys", () => {
+     expect(resolveProjectExpanded({ [cwdKey]: false }, keys)).toBe(false);
+     expect(resolveProjectExpanded({ [keys[0]!]: true, [cwdKey]: false }, keys)).toBe(true);
+   });
++
++  it("keeps custom named section collapse state isolated from member projects", () => {
++    const keys = sidebarFolderExpansionKeys({
++      projectKey: "section:Sports",
++      memberProjects: [{ physicalProjectKey: "local:/code/alpha", workspaceRoot: "/code/alpha" }],
++    });
++
++    expect(keys).toEqual(["section:Sports"]);
++    expect(resolveProjectExpanded({ "local:/code/alpha": false }, keys)).toBe(true);
++    expect(resolveProjectExpanded({ "section:Sports": false }, keys)).toBe(false);
++  });
+ });
+ 
+ describe("groupSidebarThreadsByProject", () => {
+diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
+index fbd1179a21..7f97ea6440 100644
+--- a/apps/web/src/components/Sidebar.logic.ts
++++ b/apps/web/src/components/Sidebar.logic.ts
+@@ -1123,6 +1123,9 @@ export function sidebarFolderExpansionKeys(group: {
+     readonly workspaceRoot: string;
+   }>;
+ }): string[] {
++  if (group.projectKey.startsWith("section:")) {
++    return [group.projectKey];
++  }
+   return [
+     group.projectKey,
+     ...group.memberProjects.map((member) => member.physicalProjectKey),
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 0a3aefa2e3..e28bcc3d58 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -556,13 +556,8 @@ function useSidebarThreads(input: {
+           return {
+             group: folder.group,
+             collapsed,
+-            // A closed folder still shows the open thread, and hints at the rest.
+-            threads: collapsed
+-              ? routeThreadOnly(folder.threads, routeRowThreadKey)
+-              : folder.threads,
+-            hiddenThreads: collapsed
+-              ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
+-              : EMPTY_THREADS,
++            threads: collapsed ? EMPTY_THREADS : folder.threads,
++            hiddenThreads: collapsed ? folder.threads : EMPTY_THREADS,
+           };
+         });
+   const orderedThreads = [
+diff --git a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+index 32864b31a6..e5915ed011 100644
+--- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+@@ -78,11 +78,23 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+         })),
+       )
+     : null;
+-  const dot = quietRows && (rawDot === "unread" || rawDot === "working") ? null : rawDot;
++  const dot = rawDot;
++  const chevron = (
++    <ChevronDownIcon
++      aria-hidden
++      className={cn(
++        "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
++        collapsed && "-rotate-90",
++      )}
++    />
++  );
+   return (
+     <li
+       data-testid="sidebar-project-folder"
+-      className="group/project-folder relative mt-2 list-none first:mt-0"
++      className={cn(
++        "group/project-folder relative list-none first:mt-0",
++        quietRows ? "mt-4" : "mt-2",
++      )}
+       onDragOver={(event) => {
+         if (!acceptsFolderDrop(event)) return;
+         event.preventDefault();
+@@ -123,16 +135,37 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+           );
+         }}
+         className={cn(
+-          "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++          "flex w-full cursor-pointer items-center rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++          quietRows ? "h-7 gap-1.5" : "h-8 gap-2.5",
+           isDropTarget && "ring-1 ring-inset ring-primary/70",
+         )}
+       >
+         {quietRows ? null : <ProjectFavicon project={group} className="size-4 shrink-0" />}
+-        <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
++        <span
++          className={cn(
++            "min-w-0 truncate",
++            quietRows
++              ? "text-xs font-normal text-sidebar-muted-foreground"
++              : "flex-1 text-sm font-medium text-sidebar-foreground/90",
++          )}
++        >
+           {group.displayName}
+         </span>
++        {quietRows ? (
++          <>
++            {chevron}
++            <span className="min-w-0 flex-1" />
++          </>
++        ) : null}
+         {dot ? (
+-          <span className={cn("size-1.5 shrink-0 rounded-full", FOLDER_DOT_CLASS_NAME[dot])}>
++          <span
++            className={cn(
++              "size-1.5 shrink-0 rounded-full",
++              FOLDER_DOT_CLASS_NAME[dot],
++              quietRows &&
++                "group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible",
++            )}
++          >
+             <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
+           </span>
+         ) : null}
+@@ -141,16 +174,15 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+             {hiddenThreads.length}
+           </span>
+         ) : null}
+-        <ChevronDownIcon
+-          aria-hidden
+-          className={cn(
+-            "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
+-            collapsed && "-rotate-90",
+-          )}
+-        />
++        {quietRows ? null : chevron}
+       </button>
+       {/* Sits over the count, which hides on hover or focus, and left of the chevron. */}
+-      <span className="absolute inset-y-0 right-6 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
++      <span
++        className={cn(
++          "absolute inset-y-0 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100",
++          quietRows ? "right-1.5" : "right-6",
++        )}
++      >
+         <SharedTooltipTrigger
+           render={
+             <Button
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 7985c2da42..8782a768fb 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -887,6 +887,22 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+       ? null
+       : topStatus;
+   const isWokeStatus = visibleTopStatus?.icon === "woke";
++  const quietFolderDot =
++    !props.quietRows || topStatus === null
++      ? null
++      : status === "failed"
++        ? { className: "bg-error", label: topStatus.label }
++        : topStatus.icon === "approval" ||
++            topStatus.icon === "input" ||
++            topStatus.icon === "request" ||
++            topStatus.icon === "woke" ||
++            status === "limited"
++          ? { className: "bg-warning", label: topStatus.label }
++          : topStatus.icon === "working" || topStatus.icon === "done"
++            ? { className: "bg-info", label: topStatus.label }
++            : topStatus.icon === "waiting"
++              ? { className: "bg-muted-foreground", label: topStatus.label }
++              : null;
+ 
+   const branchMismatch = resolveLocalCheckoutBranchMismatch({
+     effectiveEnvMode: thread.worktreePath === null ? "local" : "worktree",
+@@ -1051,20 +1067,26 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+   };
+ 
+   const rowSurfaceClassName = cn(
+-    "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++    "group/sidebar-row relative w-full cursor-pointer overflow-hidden text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++    props.quietRows ? "rounded-lg" : "rounded-md",
+     variantAction === "unsettle" &&
+       !props.isActive &&
+       "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
+     props.isActive
+-      ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
++      ? props.quietRows
++        ? "light:bg-sidebar-control-surface dark:bg-sidebar-row-active text-sidebar-foreground"
++        : "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
+       : isSelected || props.sweepAction !== null
+-        ? "bg-sidebar-row-selected text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
++        ? props.quietRows
++          ? "light:bg-sidebar-control-surface dark:bg-sidebar-row-selected text-sidebar-foreground"
++          : "bg-sidebar-row-selected text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
+         : hasUnsentDraft
+           ? cn(draftSurfaceClassName, "text-sidebar-foreground")
+-          : shouldRecede
++          : shouldRecede && !props.quietRows
+             ? "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+             : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
+-    shouldRecede &&
++    !props.quietRows &&
++      shouldRecede &&
+       (status === "preparing" || status === "working") &&
+       "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
+     isFileDragOver && "ring-1 ring-inset ring-primary/70",
+@@ -1123,28 +1145,30 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+       ref={isRegeneratingTitle ? observeVisibleAnimation : undefined}
+       className={cn(
+         "min-w-0 flex-1 text-start text-sm transition-opacity motion-reduce:transition-none",
+-        shouldRecede ? "font-normal" : "font-medium",
++        props.quietRows || shouldRecede ? "font-normal" : "font-medium",
+         isRegeneratingTitle
+           ? "relative truncate text-muted-foreground"
+-          : variant !== "slim"
+-            ? cn(
+-                "truncate",
+-                shouldRecede
+-                  ? "text-foreground/75 group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground"
+-                  : status === "failed" && !isUnread && !isWoke
+-                    ? "text-foreground/95"
+-                    : "text-foreground",
+-              )
+-            : cn(
+-                "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
+-                shouldRecede
+-                  ? "text-secondary-label"
+-                  : props.isActive || isWoke || status === "input" || status === "request"
+-                    ? "text-foreground"
+-                    : isUnread
+-                      ? "text-muted-foreground"
+-                      : "text-secondary-label/70",
+-              ),
++          : props.quietRows && variantAction !== "unsettle"
++            ? "truncate text-sidebar-foreground"
++            : variant !== "slim"
++              ? cn(
++                  "truncate",
++                  shouldRecede
++                    ? "text-foreground/75 group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground"
++                    : status === "failed" && !isUnread && !isWoke
++                      ? "text-foreground/95"
++                      : "text-foreground",
++                )
++              : cn(
++                  "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
++                  shouldRecede
++                    ? "text-secondary-label"
++                    : props.isActive || isWoke || status === "input" || status === "request"
++                      ? "text-foreground"
++                      : isUnread
++                        ? "text-muted-foreground"
++                        : "text-secondary-label/70",
++                ),
+       )}
+       dir={textDirection(thread.title)}
+     >
+@@ -1372,10 +1396,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+               className={cn(
+                 rowSurfaceClassName,
+                 multiline
+-                  ? "flex flex-col justify-center px-2.5 py-1.5"
+-                  : "flex h-9 items-center gap-2.5 px-2.5",
+-                // Lines titles up with the folder name, past its chevron and icon.
+-                inFolder && (props.quietRows ? "ps-5" : "ps-9"),
++                  ? "flex flex-col justify-center px-(--sidebar-row-content-inset) py-1.5"
++                  : cn(
++                      "flex items-center gap-2.5 px-(--sidebar-row-content-inset)",
++                      inFolder && props.quietRows ? "h-8" : "h-9",
++                    ),
++                // Classic folder rows indent past the project favicon; quiet rows align flush with section headers.
++                inFolder && !props.quietRows && "ps-9",
+               )}
+               onClick={handleClick}
+               onPointerEnter={intentPrefetch.onPointerEnter}
+@@ -1418,14 +1445,15 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+             ) : (
+               <span
+                 className={cn(
+-                  "relative ml-auto flex h-6 min-w-8 shrink-0 items-center justify-end",
++                  "relative ml-auto flex h-6 shrink-0 items-center justify-end",
++                  inFolder && props.quietRows ? "min-w-5" : "min-w-8",
+                   props.sweepAction !== null && "hidden",
+                   jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
+                 )}
+               >
+                 <span
+                   className={cn(
+-                    "inline-flex justify-end tabular-nums text-secondary-label transition-opacity",
++                    "inline-flex items-center justify-end tabular-nums text-secondary-label transition-opacity",
+                     !isWoke && "group-any-hover/sidebar-row:opacity-0",
+                   )}
+                 >
+@@ -1460,6 +1488,14 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                         </>
+                       }
+                     />
++                  ) : inFolder && props.quietRows ? (
++                    quietFolderDot ? (
++                      <span
++                        className={cn("size-1.5 shrink-0 rounded-full", quietFolderDot.className)}
++                      >
++                        <span className="sr-only">{quietFolderDot.label}</span>
++                      </span>
++                    ) : null
+                   ) : inFolder && visibleTopStatus ? (
+                     // Folder rows have no status line, so the status takes the time slot.
+                     <span
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 41b830d479..9d25e3a01b 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -599,7 +599,7 @@ export const ClientSettingsSchema = Schema.Struct({
+     Schema.withDecodingDefault(Effect.succeed({})),
+   ),
+   sidebarWorkingShelfEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+-  sidebarQuietRows: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
++  sidebarQuietRows: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+   sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(
+     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE)),
+   ),
+-- 
+2.43.0
+

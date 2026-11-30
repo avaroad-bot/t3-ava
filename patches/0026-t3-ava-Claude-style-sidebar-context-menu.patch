@@ -1,0 +1,1671 @@
+From 80d52a5f78a32167988d2ca057266439ef9cb435 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:18 +0000
+Subject: [PATCH 26/33] t3-ava: Claude-style sidebar context menu,
+
+---
+ .../desktop/src/electron/ElectronMenu.test.ts |  18 +
+ apps/desktop/src/electron/ElectronMenu.ts     |   8 +-
+ apps/web/src/components/SectionNameDialog.tsx |  98 ++++
+ apps/web/src/components/Sidebar.logic.test.ts |  32 ++
+ apps/web/src/components/Sidebar.logic.ts      |  66 +++
+ apps/web/src/components/Sidebar.tsx           | 429 +++++++++++++++++-
+ .../components/sidebar/SidebarThreadRow.tsx   |  30 ++
+ .../components/threadActionMenu.logic.test.ts |  39 ++
+ .../src/components/threadActionMenu.logic.ts  | 340 ++++++++++++++
+ apps/web/src/remoteOpen.ts                    |   2 +-
+ apps/web/src/routes/__root.tsx                |   2 +
+ apps/web/src/uiStateStore.test.ts             |   4 +
+ apps/web/src/uiStateStore.ts                  |  54 +++
+ .../client-runtime/src/operations/commands.ts |  16 +
+ .../src/state/threadCommands.ts               |  10 +
+ 15 files changed, 1136 insertions(+), 12 deletions(-)
+ create mode 100644 apps/web/src/components/SectionNameDialog.tsx
+
+diff --git a/apps/desktop/src/electron/ElectronMenu.test.ts b/apps/desktop/src/electron/ElectronMenu.test.ts
+index df98bdf4e9..0e32ddb4cf 100644
+--- a/apps/desktop/src/electron/ElectronMenu.test.ts
++++ b/apps/desktop/src/electron/ElectronMenu.test.ts
+@@ -42,4 +42,22 @@ describe("ElectronMenu", () => {
+       assert.equal(submenu[0]!.label, "C &&&& D");
+     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+   );
++
++  it.effect("maps single-letter detail hints to popup menu accelerators", () =>
++    Effect.gen(function* () {
++      const electronMenu = yield* ElectronMenu.make;
++      yield* electronMenu.showContextMenu({
++        window: { webContents: { getZoomFactor: () => 1 } } as Electron.BrowserWindow,
++        items: [
++          { id: "pin", label: "Pin", detail: "P" },
++          { id: "snooze", label: "In 1 hour", detail: "3:00 PM" },
++        ],
++        position: Option.none(),
++        source: Option.none(),
++      });
++
++      assert.equal(menu.template[0]!.accelerator, "P");
++      assert.equal(menu.template[1]!.accelerator, undefined);
++    }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
++  );
+ });
+diff --git a/apps/desktop/src/electron/ElectronMenu.ts b/apps/desktop/src/electron/ElectronMenu.ts
+index 48b61dbefd..a095502030 100644
+--- a/apps/desktop/src/electron/ElectronMenu.ts
++++ b/apps/desktop/src/electron/ElectronMenu.ts
+@@ -75,12 +75,15 @@ function normalizeContextMenuItems(source: readonly ContextMenuItem[]): ContextM
+       continue;
+     }
+ 
++    const isSingleKeyHint =
++      typeof sourceItem.detail === "string" && /^[A-Z]$/u.test(sourceItem.detail);
+     const normalizedItem: ContextMenuItem = {
+       id: sourceItem.id,
+       label:
+-        typeof sourceItem.detail === "string" && sourceItem.detail.length > 0
++        !isSingleKeyHint && typeof sourceItem.detail === "string" && sourceItem.detail.length > 0
+           ? `${sourceItem.label} (${sourceItem.detail})`
+           : sourceItem.label,
++      ...(isSingleKeyHint ? { detail: sourceItem.detail } : {}),
+       destructive: sourceItem.destructive === true,
+       disabled: sourceItem.disabled === true,
+       ...(sourceItem.separatorBefore === true ? { separatorBefore: true } : {}),
+@@ -184,6 +187,9 @@ export const make = Effect.gen(function* () {
+         // Electron reads a single & as a mnemonic marker and drops it.
+         label: item.label.replaceAll("&", "&&"),
+         enabled: !item.disabled,
++        ...(item.detail !== undefined && /^[A-Z]$/u.test(item.detail)
++          ? { accelerator: item.detail }
++          : {}),
+         ...(typeof item.checked === "boolean" ? { type: "checkbox", checked: item.checked } : {}),
+       };
+       if (item.children && item.children.length > 0) {
+diff --git a/apps/web/src/components/SectionNameDialog.tsx b/apps/web/src/components/SectionNameDialog.tsx
+new file mode 100644
+index 0000000000..e956f03e99
+--- /dev/null
++++ b/apps/web/src/components/SectionNameDialog.tsx
+@@ -0,0 +1,98 @@
++import { useEffect, useState } from "react";
++import { T, useGT } from "gt-react";
++import { create } from "zustand";
++import { formatSidebarProjectSectionOverride } from "@t3tools/contracts";
++
++import { Button } from "./ui/button";
++import { Input } from "./ui/input";
++import {
++  Dialog,
++  DialogPopup,
++  DialogHeader,
++  DialogTitle,
++  DialogDescription,
++  DialogPanel,
++  DialogFooter,
++} from "./ui/dialog";
++
++type SectionNameRequest = {
++  readonly initialValue: string;
++  readonly resolve: (name: string | null) => void;
++};
++
++const useSectionNameRequest = create<{ request: SectionNameRequest | null }>(() => ({
++  request: null,
++}));
++
++export function requestSectionName(initialValue = ""): Promise<string | null> {
++  useSectionNameRequest.getState().request?.resolve(null);
++  return new Promise((resolve) =>
++    useSectionNameRequest.setState({ request: { initialValue, resolve } }),
++  );
++}
++
++function finish(name: string | null) {
++  const request = useSectionNameRequest.getState().request;
++  useSectionNameRequest.setState({ request: null });
++  request?.resolve(name);
++}
++
++export function SectionNameDialogHost() {
++  const request = useSectionNameRequest((state) => state.request);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resolves any pending dialog promise with null when unmounting
++  useEffect(() => () => finish(null), []);
++  return request ? <SectionNameDialog initialValue={request.initialValue} /> : null;
++}
++
++function SectionNameDialog(props: { readonly initialValue: string }) {
++  const gt = useGT();
++  const [name, setName] = useState(props.initialValue);
++  const valid = formatSidebarProjectSectionOverride(name) !== null;
++
++  return (
++    <Dialog
++      open
++      onOpenChange={(open) => {
++        if (!open) finish(null);
++      }}
++    >
++      <DialogPopup className="sm:max-w-sm">
++        <form
++          className="flex min-h-0 flex-col"
++          onSubmit={(event) => {
++            event.preventDefault();
++            const trimmed = name.trim();
++            if (formatSidebarProjectSectionOverride(trimmed) === null) return;
++            finish(trimmed);
++          }}
++        >
++          <DialogHeader>
++            <DialogTitle>
++              <T>New section</T>
++            </DialogTitle>
++            <DialogDescription>
++              <T>Group related projects under a named sidebar section.</T>
++            </DialogDescription>
++          </DialogHeader>
++          <DialogPanel>
++            <Input
++              autoFocus
++              value={name}
++              onChange={(event) => setName(event.target.value)}
++              placeholder={gt("Section name")}
++              aria-label={gt("Section name")}
++            />
++          </DialogPanel>
++          <DialogFooter>
++            <Button type="button" variant="outline" onClick={() => finish(null)}>
++              <T>Cancel</T>
++            </Button>
++            <Button type="submit" disabled={!valid}>
++              <T>Create</T>
++            </Button>
++          </DialogFooter>
++        </form>
++      </DialogPopup>
++    </Dialog>
++  );
++}
+diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
+index db5686c801..399d1d2d17 100644
+--- a/apps/web/src/components/Sidebar.logic.test.ts
++++ b/apps/web/src/components/Sidebar.logic.test.ts
+@@ -26,6 +26,7 @@ import {
+   shouldRecedeSidebarThread,
+   sortInboxThreadsByReturn,
+   resolveFolderDropTarget,
++  orderFolderThreadsWithNesting,
+   resolveSidebarDropTarget,
+   planFolderThreadDrop,
+   planSidebarThreadDrop,
+@@ -1970,3 +1971,34 @@ describe("resolveFolderDropTarget", () => {
+     ).toBeNull();
+   });
+ });
++
++describe("orderFolderThreadsWithNesting", () => {
++  it("groups nested child chats directly under their parent and ignores cycles", () => {
++    const env = "env-1" as never;
++    const threads = [
++      { environmentId: env, id: "t1" as never },
++      { environmentId: env, id: "t2" as never },
++      { environmentId: env, id: "t3" as never },
++      { environmentId: env, id: "t4" as never },
++    ];
++    const nested = orderFolderThreadsWithNesting(threads, {
++      "env-1:t3": "env-1:t1",
++      "env-1:t4": "env-1:t3",
++    });
++    expect(nested.map((entry) => [entry.thread.id, entry.nestDepth])).toEqual([
++      ["t1", 0],
++      ["t3", 1],
++      ["t4", 2],
++      ["t2", 0],
++    ]);
++
++    const cyclic = orderFolderThreadsWithNesting(threads.slice(0, 2), {
++      "env-1:t1": "env-1:t2",
++      "env-1:t2": "env-1:t1",
++    });
++    expect(cyclic.map((entry) => [entry.thread.id, entry.nestDepth])).toEqual([
++      ["t1", 0],
++      ["t2", 0],
++    ]);
++  });
++});
+diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
+index d4e4fcdf4e..999d2d2fd7 100644
+--- a/apps/web/src/components/Sidebar.logic.ts
++++ b/apps/web/src/components/Sidebar.logic.ts
+@@ -610,6 +610,72 @@ export function resolveFolderDropTarget(input: {
+   };
+ }
+ 
++export interface NestedFolderThread<T> {
++  readonly thread: T;
++  readonly nestDepth: number;
++}
++
++/**
++ * Places chats nested via "Move under" directly beneath their parent inside the
++ * same folder while preserving sibling order and ignoring cycles or missing parents.
++ */
++export function orderFolderThreadsWithNesting<
++  T extends { readonly environmentId: EnvironmentId; readonly id: ThreadId },
++>(
++  threads: readonly T[],
++  threadParentByKey: Readonly<Record<string, string>>,
++): ReadonlyArray<NestedFolderThread<T>> {
++  if (threads.length === 0) return [];
++  const keyOf = (thread: T) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
++  const keySet = new Set(threads.map(keyOf));
++  const parentByKey = new Map<string, string>();
++  const childrenByParent = new Map<string, T[]>();
++
++  for (const thread of threads) {
++    const key = keyOf(thread);
++    const parent = threadParentByKey[key];
++    if (!parent || parent === key || !keySet.has(parent)) continue;
++    // Guard against cycles in persisted state.
++    let cursor: string | undefined = parent;
++    let cyclic = false;
++    const seen = new Set<string>([key]);
++    while (cursor !== undefined) {
++      if (seen.has(cursor)) {
++        cyclic = true;
++        break;
++      }
++      seen.add(cursor);
++      const next: string | undefined = threadParentByKey[cursor];
++      cursor = next && keySet.has(next) ? next : undefined;
++    }
++    if (cyclic) continue;
++    parentByKey.set(key, parent);
++    const existing = childrenByParent.get(parent);
++    if (existing) existing.push(thread);
++    else childrenByParent.set(parent, [thread]);
++  }
++
++  if (parentByKey.size === 0) {
++    return threads.map((thread) => ({ thread, nestDepth: 0 }));
++  }
++
++  const ordered: NestedFolderThread<T>[] = [];
++  const visit = (thread: T, depth: number) => {
++    ordered.push({ thread, nestDepth: depth });
++    const children = childrenByParent.get(keyOf(thread));
++    if (!children) return;
++    for (const child of children) {
++      visit(child, Math.min(depth + 1, 2));
++    }
++  };
++  for (const thread of threads) {
++    if (!parentByKey.has(keyOf(thread))) {
++      visit(thread, 0);
++    }
++  }
++  return ordered;
++}
++
+ export function applySidebarThreadDrop<
+   T extends Pick<
+     SidebarThreadSummary,
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 6b2d37dd0a..e13a9ccb8c 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -58,7 +58,13 @@ import {
+ } from "@t3tools/client-runtime/environment";
+ import {
+   AuthOrchestrationOperateScope,
++  buildRemoteOpenUrl,
++  type ContextMenuItem,
+   type ContextMenuSource,
++  EDITORS,
++  type EditorId,
++  formatSidebarProjectSectionOverride,
++  parseSidebarProjectSectionOverride,
+   ProjectId,
+   type ScopedThreadRef,
+   type ThreadId,
+@@ -110,14 +116,17 @@ import { configuredHostedAppUrl } from "../hostedPairing";
+ import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
+ import { SidebarFolderDrop } from "./sidebar/SidebarFolderDrop";
+ import {
++  derivePhysicalProjectKey,
+   pickableProjectGroups,
+   selectProjectGroupingSettings,
+ } from "@t3tools/client-runtime/state/project-grouping";
+ import {
+   buildSidebarProjectPickerEntries,
++  listNamedProjectSections,
+   projectGroupsSpanEnvironments,
+   resolveSidebarProjectScopeKeys,
+   getSidebarProjectSettingsKey,
++  withProjectGroupingOverride,
+   type SidebarProjectSnapshot,
+ } from "../sidebarProjectGrouping";
+ import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
+@@ -154,16 +163,29 @@ import {
+   useProjects,
+   useServerConfigs,
+   useQuietThreadShells,
++  waitForThreadShell,
+ } from "../state/entities";
+ import { environmentPresentations } from "../state/presentation";
+ import { primaryServerKeybindingsAtom } from "../state/server";
+ import { environmentProjects } from "../state/projects";
++import { shellEnvironment } from "../state/shell";
+ import { threadEnvironment } from "../state/threads";
+ import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
+ import { useThreadSearch } from "../state/queries";
++import { useAtomCommand } from "../state/use-atom-command";
+ import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
+ import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
+ import { appAtomRegistry } from "../rpc/atomRegistry";
++import {
++  openRemoteEditorUrl,
++  remoteOpenResolutionAtom,
++  useRemoteCapableEditors,
++} from "../remoteOpen";
++import {
++  revealInFileExplorerLabelForKind,
++  revealInFileExplorerLabelForOs,
++} from "./preview/fileExplorerLabel";
++import { requestSectionName } from "./SectionNameDialog";
+ import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
+ import { openGuestShareDialog } from "./chat/guestShareDialogState";
+ import {
+@@ -172,7 +194,7 @@ import {
+   resolveThreadRouteTarget,
+ } from "../threadRoutes";
+ import type { SidebarThreadSummary } from "../types";
+-import { cn } from "~/lib/utils";
++import { cn, newThreadId } from "~/lib/utils";
+ import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
+ import { ProjectRowActions } from "./ProjectComboboxRow";
+ import {
+@@ -194,6 +216,7 @@ import {
+   firstValidTimestampMs,
+   isSidebarNestedLinkClick,
+   isTrailingDoubleClick,
++  orderFolderThreadsWithNesting,
+   orderItemsByPreferredIds,
+   planFolderThreadDrop,
+   planSidebarThreadDrop,
+@@ -278,6 +301,7 @@ import {
+   SidebarSearchResultRow,
+   SortableThreadRow,
+   type SidebarProviderEntry,
++  type SidebarRowQuickShortcut,
+   type SidebarSweepAction,
+ } from "./sidebar/SidebarThreadRow";
+ import {
+@@ -492,6 +516,7 @@ function useSidebarThreads(input: {
+   // Shared with the old per-project sidebar, so folders keep their open state.
+   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
+   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
++  const threadParentByKey = useUiStateStore((store) => store.threadParentByKey);
+   const [settledTail, setSettledTail] = useState({
+     scopeKey: projectScopeKey,
+     count: SETTLED_TAIL_INITIAL_COUNT,
+@@ -556,11 +581,17 @@ function useSidebarThreads(input: {
+             projectExpandedById,
+             sidebarFolderExpansionKeys(folder.group),
+           );
++          const nested = orderFolderThreadsWithNesting(folder.threads, threadParentByKey);
++          const orderedFolderThreads = nested.map((entry) => entry.thread);
++          const nestDepthByKey = new Map(
++            nested.map((entry) => [threadShellKey(entry.thread), entry.nestDepth] as const),
++          );
+           return {
+             group: folder.group,
+             collapsed,
+-            threads: collapsed ? EMPTY_THREADS : folder.threads,
+-            hiddenThreads: collapsed ? folder.threads : EMPTY_THREADS,
++            threads: collapsed ? EMPTY_THREADS : orderedFolderThreads,
++            nestDepthByKey,
++            hiddenThreads: collapsed ? orderedFolderThreads : EMPTY_THREADS,
+           };
+         });
+   const orderedThreads = [
+@@ -913,6 +944,9 @@ const SIDEBAR_DRAG_DISTANCE = 6;
+ const SIDEBAR_AUTO_SCROLL: AutoScrollOptions = { threshold: { x: 0, y: 0.05 }, acceleration: 3 };
+ 
+ const SIDEBAR_DRAG_LABEL_HEIGHT = 24;
++const EDITOR_LABEL_BY_ID = new Map<EditorId, string>(
++  EDITORS.map((editor) => [editor.id, editor.label] as const),
++);
+ 
+ const threadSearchResultId = (index: number) => `sidebar-thread-search-result-${index}`;
+ 
+@@ -971,6 +1005,68 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const regenerateThreadTitle = useOrchestrationCommand(threadEnvironment.regenerateTitle, {
+     reportFailure: false,
+   });
++  const forkThreadLatest = useAtomCommand(threadEnvironment.forkLatest, {
++    reportFailure: false,
++  });
++  const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
++    reportFailure: false,
++  });
++  const remoteCapableEditors = useRemoteCapableEditors();
++  const setThreadParent = useUiStateStore((store) => store.setThreadParent);
++  const moveProjectKeysToSection = useStableCallback(
++    (physicalProjectKeys: readonly string[], sectionName: string | null) => {
++      const override =
++        sectionName === null ? "inherit" : formatSidebarProjectSectionOverride(sectionName);
++      if (override === null) return;
++      let nextOverrides = projectGroupingSettings.sidebarProjectGroupingOverrides;
++      for (const key of physicalProjectKeys) {
++        nextOverrides = withProjectGroupingOverride(nextOverrides, key, override);
++      }
++      void persistClientSettingsPatch({ sidebarProjectGroupingOverrides: nextOverrides });
++    },
++  );
++  const forkSidebarThread = useStableCallback(
++    async (threadRef: ScopedThreadRef, title: string) => {
++      const targetThreadId = newThreadId();
++      const targetThreadRef = scopeThreadRef(threadRef.environmentId, targetThreadId);
++      const result = await forkThreadLatest({
++        environmentId: threadRef.environmentId,
++        input: {
++          sourceThreadId: threadRef.threadId,
++          targetThreadId,
++          title: `${title} fork`,
++        },
++      });
++      if (result._tag === "Failure") {
++        if (!isAtomCommandInterrupted(result)) {
++          const error = squashAtomCommandFailure(result);
++          toastManager.add(
++            stackedThreadToast({
++              type: "error",
++              title: gt("Failed to fork thread"),
++              description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
++            }),
++          );
++        }
++        return;
++      }
++      const ready = await waitForThreadShell(targetThreadRef);
++      if (!ready) {
++        toastManager.add(
++          stackedThreadToast({
++            type: "info",
++            title: gt("Thread forked"),
++            description: gt("Open the new thread from the sidebar once it finishes syncing."),
++          }),
++        );
++        return;
++      }
++      void router.navigate({
++        to: "/$environmentId/$threadId",
++        params: buildThreadRouteParams(targetThreadRef),
++      });
++    },
++  );
+   const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
+     onError: (error) => {
+       toastManager.add(
+@@ -1447,16 +1543,62 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       const api = readLocalApi();
+       if (!api) return;
+       void (async () => {
++        const sameBucket = allFolderGroups.filter((candidate) => candidate.archived === group.archived);
++        const bucketIndex = sameBucket.findIndex((candidate) => candidate.projectKey === group.projectKey);
++        const previousGroup = bucketIndex > 0 ? sameBucket[bucketIndex - 1] : undefined;
++        const nextGroup =
++          bucketIndex >= 0 && bucketIndex < sameBucket.length - 1
++            ? sameBucket[bucketIndex + 1]
++            : undefined;
++        const existingSections = listNamedProjectSections(projectGroupingSettings.sidebarProjectGroupingOverrides);
++        const currentSection = parseSidebarProjectSectionOverride(group.projectKey);
++        const sectionSubmenu: ContextMenuItem<string>[] = [
++          ...existingSections.map((name) => ({
++            id: `move-to-section:name:${name}`,
++            label: name,
++            checked: currentSection === name,
++          })),
++          {
++            id: "move-to-section:new",
++            label: gt("New section…"),
++            separatorBefore: existingSections.length > 0,
++          },
++          ...(currentSection !== null
++            ? [{ id: "move-to-section:none", label: gt("Remove from section") }]
++            : []),
++        ];
+         const clicked = await settlePromise(() =>
+           api.contextMenu.show(
+             [
+               { id: "new-thread", label: gt("New thread") },
+               { id: "copy-path", label: gt("Copy path") },
++              ...(previousGroup || nextGroup
++                ? [
++                    ...(previousGroup
++                      ? [{ id: "move-up", label: gt("Move section up"), separatorBefore: true }]
++                      : []),
++                    ...(nextGroup
++                      ? [
++                          {
++                            id: "move-down",
++                            label: gt("Move section down"),
++                            separatorBefore: !previousGroup,
++                          },
++                        ]
++                      : []),
++                  ]
++                : []),
++              {
++                id: "move-to-section",
++                label: gt("Move to section"),
++                separatorBefore: !previousGroup && !nextGroup,
++                children: sectionSubmenu,
++              },
+               ...(canPinProject(group)
+                 ? [
+                     group.pinned
+-                      ? { id: "unpin", label: gt("Unpin project"), icon: "pin-off" }
+-                      : { id: "pin", label: gt("Pin project"), icon: "pin" },
++                      ? { id: "unpin", label: gt("Unpin project"), icon: "pin-off", separatorBefore: true }
++                      : { id: "pin", label: gt("Pin project"), icon: "pin", separatorBefore: true },
+                   ]
+                 : []),
+               { id: "project-settings", label: gt("Project settings"), icon: "settings" },
+@@ -1465,7 +1607,31 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+             source,
+           ),
+         );
+-        if (clicked._tag === "Failure") return;
++        if (clicked._tag === "Failure" || clicked.value === null) return;
++        if (clicked.value === "move-up" && previousGroup) {
++          reorderProjectFolder(group.projectKey, previousGroup.projectKey, "before");
++          return;
++        }
++        if (clicked.value === "move-down" && nextGroup) {
++          reorderProjectFolder(group.projectKey, nextGroup.projectKey, "after");
++          return;
++        }
++        if (clicked.value === "move-to-section:new") {
++          const name = await requestSectionName();
++          if (name) moveProjectKeysToSection(projectFolderOrderKeys(group), name);
++          return;
++        }
++        if (clicked.value === "move-to-section:none") {
++          moveProjectKeysToSection(projectFolderOrderKeys(group), null);
++          return;
++        }
++        if (clicked.value.startsWith("move-to-section:name:")) {
++          moveProjectKeysToSection(
++            projectFolderOrderKeys(group),
++            clicked.value.slice("move-to-section:name:".length),
++          );
++          return;
++        }
+         switch (clicked.value) {
+           case "new-thread":
+             startThreadInProjectFolder(group);
+@@ -2915,6 +3081,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           timestampFormat,
+           thread.environmentId,
+         );
++        const threadProject =
++          projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null;
+         const threadProjectGroup =
+           projectGroupsRef.current.find((project) =>
+             project.memberProjectRefs.some(
+@@ -2923,14 +3091,101 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                 projectRef.projectId === thread.projectId,
+             ),
+           ) ?? null;
++        const envConfig = serverConfigs.get(thread.environmentId);
++        const remoteOpen = appAtomRegistry.get(remoteOpenResolutionAtom(thread.environmentId));
++        const canOperateEnv = readEnvironmentScope(
++          threadRef.environmentId,
++          AuthOrchestrationOperateScope,
++        );
++        const isLocalExec = remoteOpen.state.mode === "local-exec" && canOperateEnv;
++        const remoteHost =
++          remoteOpen.state.mode === "remote-links" ? remoteOpen.state.host : null;
++        const availableOpenEditors: readonly EditorId[] = isLocalExec
++          ? (envConfig?.availableEditors ?? [])
++          : remoteHost !== null
++            ? remoteCapableEditors
++            : [];
++        const openInItems: Array<{
++          readonly id: `open-in:${string}`;
++          readonly label: string;
++          readonly icon?: string;
++        }> = [];
++        if (threadWorkspacePath !== null) {
++          if (
++            isLocalExec &&
++            envConfig?.shellRevealInFileManager === true &&
++            availableOpenEditors.includes("file-manager")
++          ) {
++            openInItems.push({
++              id: "open-in:reveal",
++              label:
++                envConfig.shellRevealInFileManagerKind === undefined
++                  ? revealInFileExplorerLabelForOs(envConfig.environment.platform.os, messages)
++                  : revealInFileExplorerLabelForKind(
++                      envConfig.shellRevealInFileManagerKind,
++                      messages,
++                    ),
++              icon: "folder-tree",
++            });
++          }
++          for (const editorId of availableOpenEditors) {
++            if (editorId === "file-manager") continue;
++            openInItems.push({
++              id: `open-in:editor:${editorId}`,
++              label: EDITOR_LABEL_BY_ID.get(editorId) ?? editorId,
++            });
++          }
++        }
++        const existingSections = listNamedProjectSections(projectGroupingSettings.sidebarProjectGroupingOverrides);
++        const currentSection = threadProject
++          ? parseSidebarProjectSectionOverride(
++              projectGroupingSettings.sidebarProjectGroupingOverrides?.[derivePhysicalProjectKey(threadProject)] ??
++                (threadProjectGroup?.projectKey ?? ""),
++            )
++          : null;
++        const parentMap = useUiStateStore.getState().threadParentByKey;
++        const currentParentKey = parentMap[threadKey] ?? null;
++        const folderForThread =
++          projectFolders?.find((folder) =>
++            folder.threads.some((candidate) => threadShellKey(candidate) === threadKey),
++          ) ?? null;
++        const isDescendantOfCurrent = (candidateKey: string): boolean => {
++          let cursor: string | undefined = candidateKey;
++          const seen = new Set<string>();
++          while (cursor !== undefined && !seen.has(cursor)) {
++            if (cursor === threadKey) return true;
++            seen.add(cursor);
++            cursor = parentMap[cursor];
++          }
++          return false;
++        };
++        const moveUnderCandidates = folderForThread
++          ? folderForThread.threads
++              .map((candidate) => ({
++                key: threadShellKey(candidate),
++                title: candidate.title,
++              }))
++              .filter(
++                (candidate) =>
++                  candidate.key !== threadKey && !isDescendantOfCurrent(candidate.key),
++              )
++          : [];
+         const clicked = await settlePromise(() =>
+           api.contextMenu.show(
+             buildThreadActionMenuItems({
+-              canOperate: readEnvironmentScope(
+-                threadRef.environmentId,
+-                AuthOrchestrationOperateScope,
+-              ),
++              layout: boringSidebarEnabled ? "claude" : "classic",
++              canOperate: canOperateEnv,
+               canTriage: threadTriagePermitted(threadRef.environmentId),
++              canFork: configLoaded,
++              openInItems,
++              sectionOptions:
++                threadProject && !threadProjectGroup?.archived
++                  ? { currentSection, sections: existingSections }
++                  : null,
++              moveUnderOptions:
++                moveUnderCandidates.length > 0 || currentParentKey !== null
++                  ? { currentParentKey, candidates: moveUnderCandidates }
++                  : null,
+               branch: thread.branch ?? null,
+               // An archived project is not a filter choice.
+               projectFilter:
+@@ -2972,6 +3227,97 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           !checkThreadOperations([thread], isThreadTriageAction(clicked.value))
+         )
+           return;
++        if (clicked.value.startsWith("open-in:")) {
++          if (!threadWorkspacePath) return;
++          if (clicked.value === "open-in:reveal") {
++            const result = await openInEditor({
++              environmentId: threadRef.environmentId,
++              input: { cwd: threadWorkspacePath, editor: "file-manager", reveal: true },
++            });
++            if (result._tag === "Failure") {
++              toastManager.add(
++                stackedThreadToast({
++                  type: "error",
++                  title: gt("Unable to reveal folder"),
++                  description: threadWorkspacePath,
++                }),
++              );
++            }
++            return;
++          }
++          if (clicked.value.startsWith("open-in:editor:")) {
++            const editor = clicked.value.slice("open-in:editor:".length) as EditorId;
++            if (remoteHost !== null) {
++              const url = buildRemoteOpenUrl({
++                editor,
++                ...remoteHost,
++                absolutePath: threadWorkspacePath,
++                isFile: false,
++              });
++              if (url !== undefined && (await openRemoteEditorUrl(url))) return;
++              toastManager.add(
++                stackedThreadToast({
++                  type: "error",
++                  title: gt("Could not open in {editor}", {
++                    editor: EDITOR_LABEL_BY_ID.get(editor) ?? editor,
++                  }),
++                  description: threadWorkspacePath,
++                }),
++              );
++              return;
++            }
++            const result = await openInEditor({
++              environmentId: threadRef.environmentId,
++              input: { cwd: threadWorkspacePath, editor },
++            });
++            if (result._tag === "Failure") {
++              toastManager.add(
++                stackedThreadToast({
++                  type: "error",
++                  title: gt("Could not open in {editor}", {
++                    editor: EDITOR_LABEL_BY_ID.get(editor) ?? editor,
++                  }),
++                  description: threadWorkspacePath,
++                }),
++              );
++            }
++          }
++          return;
++        }
++        if (clicked.value.startsWith("move-to-section:")) {
++          if (!threadProject) return;
++          const physicalKey = derivePhysicalProjectKey(threadProject);
++          if (clicked.value === "move-to-section:new") {
++            const name = await requestSectionName();
++            if (name) moveProjectKeysToSection([physicalKey], name);
++            return;
++          }
++          if (clicked.value === "move-to-section:none") {
++            moveProjectKeysToSection([physicalKey], null);
++            return;
++          }
++          if (clicked.value.startsWith("move-to-section:name:")) {
++            moveProjectKeysToSection(
++              [physicalKey],
++              clicked.value.slice("move-to-section:name:".length),
++            );
++          }
++          return;
++        }
++        if (clicked.value.startsWith("move-under:")) {
++          if (clicked.value === "move-under:top") {
++            setThreadParent(threadKey, null);
++            return;
++          }
++          if (clicked.value.startsWith("move-under:thread:")) {
++            setThreadParent(threadKey, clicked.value.slice("move-under:thread:".length));
++          }
++          return;
++        }
++        if (clicked.value === "fork") {
++          await forkSidebarThread(threadRef, thread.title);
++          return;
++        }
+         if (clicked.value?.startsWith("snooze:")) {
+           const preset =
+             clicked.value === "snooze:custom"
+@@ -3187,6 +3533,65 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     (threadRef: ScopedThreadRef, position: { x: number; y: number }, source: ContextMenuSource) =>
+       handleThreadContextMenu(threadRef, position, source, true),
+   );
++  const handleThreadQuickShortcut = useStableCallback(
++    (threadRef: ScopedThreadRef, key: SidebarRowQuickShortcut) => {
++      const threadKey = scopedThreadKey(threadRef);
++      const thread = threadByKeyRef.current.get(threadKey);
++      if (!thread) return;
++      if (key === "u") {
++        if (thread.latestRun?.completedAt != null && threadRuntimeCanArchive(thread.runtime)) {
++          markThreadUnread(threadRef);
++        }
++        return;
++      }
++      if (!checkThreadOperations([thread])) return;
++      switch (key) {
++        case "p":
++          if (thread.pinnedAt != null) attemptUnpin(threadRef);
++          else attemptPin(threadRef);
++          return;
++        case "r":
++          startThreadRename(threadRef, thread.title);
++          return;
++        case "f":
++          void forkSidebarThread(threadRef, thread.title);
++          return;
++        case "a": {
++          if (!threadRuntimeCanArchive(thread.runtime)) return;
++          const api = readLocalApi();
++          void (async () => {
++            if (confirmThreadArchive && api) {
++              const confirmed = await settlePromise(() =>
++                api.dialogs.confirm(gt('Archive thread "{title}"?', { title: thread.title })),
++              );
++              if (confirmed._tag === "Failure" || !confirmed.value) return;
++            }
++            await archiveThread(threadRef);
++          })();
++          return;
++        }
++        case "d": {
++          const api = readLocalApi();
++          void (async () => {
++            if (confirmThreadDelete && api) {
++              const confirmed = await settlePromise(() =>
++                api.dialogs.confirm(
++                  [
++                    gt('Delete thread "{title}"?', { title: thread.title }),
++                    gt("This permanently clears conversation history for this thread."),
++                  ].join("\n"),
++                  { variant: "destructive" },
++                ),
++              );
++              if (confirmed._tag === "Failure" || !confirmed.value) return;
++            }
++            await deleteThread(threadRef);
++          })();
++          return;
++        }
++      }
++    },
++  );
+ 
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window keydown for thread navigation shortcuts using the current thread list
+   useEffect(() => {
+@@ -3711,6 +4116,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                       section: SidebarSection,
+                       // The tree row of the project folder this row sits in.
+                       folderRow?: string,
++                      nestDepth = 0,
+                     ) => {
+                       const threadKey = scopedThreadKey(
+                         scopeThreadRef(thread.environmentId, thread.id),
+@@ -3737,6 +4143,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           thread={thread}
+                           variant={rowVariant}
+                           quietRows={quietSidebarRows}
++                          nestDepth={nestDepth}
+                           navigationParent={
+                             folderRow ??
+                             (section === "working" || section === "snoozed" || section === "settled"
+@@ -3811,6 +4218,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           onUnsnooze={attemptUnsnooze}
+                           onUnpin={attemptUnpin}
+                           onAcknowledgeWoke={acknowledgeWoke}
++                          onQuickShortcut={handleThreadQuickShortcut}
+                           onFileDropThreads={handleThreadFileDrop}
+                         />
+                       );
+@@ -3862,6 +4270,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                                 thread,
+                                 "active",
+                                 sidebarFolderRowId(folder.group.projectKey),
++                                folder.nestDepthByKey.get(threadShellKey(thread)) ?? 0,
+                               ),
+                             );
+                           }
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index dee75062a4..fd38a62d52 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -604,12 +604,15 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className:
+   return <Icon aria-hidden className={cn("shrink-0", props.className)} />;
+ }
+ 
++export type SidebarRowQuickShortcut = "p" | "u" | "r" | "f" | "a" | "d";
++
+ type SidebarThreadRowProps = {
+   thread: SidebarThreadSummary;
+   // "folder" is a one-line row inside a boring sidebar project folder;
+   // "folder-multiline" adds the card's environment and PR line under it.
+   variant: "card" | "slim" | "folder" | "folder-multiline";
+   quietRows?: boolean;
++  nestDepth?: number;
+   navigationParent?: string | undefined;
+   variantAction: SidebarSweepAction;
+   settlementSupported: boolean;
+@@ -661,6 +664,7 @@ type SidebarThreadRowProps = {
+   onUnsnooze: (threadRef: ScopedThreadRef) => void;
+   onUnpin: (threadRef: ScopedThreadRef) => void;
+   onAcknowledgeWoke: (threadRef: ScopedThreadRef, visitedAt: string) => void;
++  onQuickShortcut?: ((threadRef: ScopedThreadRef, key: SidebarRowQuickShortcut) => void) | undefined;
+   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
+ };
+ 
+@@ -715,6 +719,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+     onCommitRename,
+     onContextMenu,
+     onAcknowledgeWoke,
++    onQuickShortcut,
+     onFileDropThreads,
+     onRenameTitleChange,
+     onSettle,
+@@ -967,6 +972,28 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+       onStartRename(threadRef, thread.title);
+       return;
+     }
++    if (
++      !isRenaming &&
++      onQuickShortcut &&
++      !event.metaKey &&
++      !event.ctrlKey &&
++      !event.altKey &&
++      !event.shiftKey
++    ) {
++      const lower = event.key.toLowerCase();
++      if (
++        lower === "p" ||
++        lower === "u" ||
++        lower === "r" ||
++        lower === "f" ||
++        lower === "a" ||
++        lower === "d"
++      ) {
++        event.preventDefault();
++        onQuickShortcut(threadRef, lower);
++        return;
++      }
++    }
+     if (event.key !== "Enter" && event.key !== " ") return;
+     event.preventDefault();
+     onThreadActivate(threadRef);
+@@ -1368,6 +1395,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+   if (variant !== "card") {
+     const multiline = variant === "folder-multiline";
+     const inFolder = variant === "folder" || multiline;
++    const nestDepth = inFolder ? (props.nestDepth ?? 0) : 0;
+     return (
+       <li
+         data-thread-item={threadKey}
+@@ -1376,6 +1404,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+         className={cn(
+           "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(9)]",
+           metaLine !== null && multiline && "[contain-intrinsic-size:auto_--spacing(13.5)]",
++          nestDepth === 1 && "ms-3 border-l border-sidebar-border/60 pl-1.5",
++          nestDepth >= 2 && "ms-6 border-l border-sidebar-border/60 pl-1.5",
+           sortable?.isDragging && "relative z-20",
+         )}
+       >
+diff --git a/apps/web/src/components/threadActionMenu.logic.test.ts b/apps/web/src/components/threadActionMenu.logic.test.ts
+index d73a50f7a1..34ac68ed74 100644
+--- a/apps/web/src/components/threadActionMenu.logic.test.ts
++++ b/apps/web/src/components/threadActionMenu.logic.test.ts
+@@ -88,4 +88,43 @@ describe("buildThreadActionMenuItems", () => {
+     const items = buildThreadActionMenuItems({ ...baseState, canRename: false });
+     expect(items.filter((item) => item.disabled).map((item) => item.id)).toEqual(["rename"]);
+   });
++
++  it("builds the Claude-style sidebar menu with shortcuts, Move to section, and Move under", () => {
++    const items = buildThreadActionMenuItems({
++      ...baseState,
++      layout: "claude",
++      openInItems: [{ id: "open-in:editor:cursor", label: "Cursor" }],
++      sectionOptions: { currentSection: "Analytics", sections: ["Primary", "Analytics"] },
++      moveUnderOptions: {
++        currentParentKey: null,
++        candidates: [{ key: "env:parent-1", title: "Parent chat" }],
++      },
++    });
++    expect(items.map((item) => item.id)).toEqual([
++      "open-in",
++      "pin",
++      "mark-unread",
++      "rename",
++      "fork",
++      "move-to-section",
++      "move-under",
++      "more",
++      "archive",
++      "delete",
++    ]);
++    expect(items.find((item) => item.id === "pin")?.detail).toBe("P");
++    expect(items.find((item) => item.id === "fork")?.detail).toBe("F");
++    expect(items.find((item) => item.id === "delete")?.destructive).toBe(true);
++    expect(
++      items.find((item) => item.id === "move-to-section")?.children?.map((child) => child.id),
++    ).toEqual([
++      "move-to-section:name:Primary",
++      "move-to-section:name:Odds",
++      "move-to-section:new",
++      "move-to-section:none",
++    ]);
++    expect(
++      items.find((item) => item.id === "move-under")?.children?.map((child) => child.id),
++    ).toEqual(["move-under:thread:env:parent-1"]);
++  });
+ });
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index 211e812c67..c505fb0295 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -5,6 +5,8 @@ import { msg } from "gt-react";
+ import { m, type MessageResolver } from "../i18n/messages";
+ 
+ export type ThreadActionMenuId =
++  | "open-in"
++  | `open-in:${string}`
+   | "find"
+   | "new-thread-on-branch"
+   | "filter-by-project"
+@@ -21,6 +23,12 @@ export type ThreadActionMenuId =
+   | `snooze:${string}`
+   | "unsnooze"
+   | "rename"
++  | "fork"
++  | "move-to-section"
++  | `move-to-section:${string}`
++  | "move-under"
++  | `move-under:${string}`
++  | "more"
+   | "regenerate-title"
+   | "mark-unread"
+   | "share-guest"
+@@ -127,10 +135,38 @@ export interface ThreadActionMenuState {
+   readonly canShareWithGuest?: boolean;
+   /** A No project thread with its own folder, on a server that can promote it. */
+   readonly canTurnIntoProject?: boolean;
++  /** Claude-style compact sidebar menu layout (Open in, Pin/Unread/Rename/Fork, Move to section/Move under, Archive/Delete). */
++  readonly layout?: "classic" | "claude";
++  readonly canFork?: boolean;
++  readonly openInItems?: ReadonlyArray<{
++    readonly id: `open-in:${string}`;
++    readonly label: string;
++    readonly icon?: string;
++    readonly iconImage?: string;
++  }>;
++  readonly sectionOptions?: {
++    readonly currentSection: string | null;
++    readonly sections: readonly string[];
++  } | null;
++  readonly moveUnderOptions?: {
++    readonly currentParentKey: string | null;
++    readonly candidates: ReadonlyArray<{ readonly key: string; readonly title: string }>;
++  } | null;
+ }
+ 
+ /** Local navigation, read markers, and copying remain available to read-only clients. */
+ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
++  if (
++    action === "open-in" ||
++    action.startsWith("open-in:") ||
++    action === "move-to-section" ||
++    action.startsWith("move-to-section:") ||
++    action === "move-under" ||
++    action.startsWith("move-under:") ||
++    action === "more"
++  ) {
++    return false;
++  }
+   return ![
+     "find",
+     "new-thread-on-branch",
+@@ -155,10 +191,314 @@ export function isThreadTriageAction(action: string): boolean {
+   );
+ }
+ 
++function buildClaudeSidebarThreadMenuItems(
++  state: ThreadActionMenuState,
++  resolve: MessageResolver,
++): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
++  const openInChildren: ContextMenuItem<ThreadActionMenuId>[] = [
++    ...(state.openInItems ?? []).map((entry) => ({
++      id: entry.id,
++      label: entry.label,
++      ...(entry.icon !== undefined ? { icon: entry.icon } : {}),
++      ...(entry.iconImage !== undefined ? { iconImage: entry.iconImage } : {}),
++    })),
++    {
++      id: "copy-path",
++      label: resolve(msg("Copy path")),
++      icon: "folder",
++      separatorBefore: (state.openInItems?.length ?? 0) > 0,
++    },
++  ];
++
++  const sectionChildren: ContextMenuItem<ThreadActionMenuId>[] = state.sectionOptions
++    ? [
++        ...state.sectionOptions.sections.map((sectionName) => ({
++          id: `move-to-section:name:${sectionName}` as const,
++          label: sectionName,
++          checked: state.sectionOptions?.currentSection === sectionName,
++        })),
++        {
++          id: "move-to-section:new" as const,
++          label: resolve(msg("New section…")),
++          separatorBefore: state.sectionOptions.sections.length > 0,
++        },
++        ...(state.sectionOptions.currentSection !== null
++          ? [
++              {
++                id: "move-to-section:none" as const,
++                label: resolve(msg("Remove from section")),
++              },
++            ]
++          : []),
++      ]
++    : [];
++
++  const moveUnderChildren: ContextMenuItem<ThreadActionMenuId>[] = state.moveUnderOptions
++    ? [
++        ...(state.moveUnderOptions.currentParentKey !== null
++          ? [
++              {
++                id: "move-under:top" as const,
++                label: resolve(msg("Move to top level")),
++              },
++            ]
++          : []),
++        ...state.moveUnderOptions.candidates.map((candidate, index) => ({
++          id: `move-under:thread:${candidate.key}` as const,
++          label: candidate.title,
++          checked: state.moveUnderOptions?.currentParentKey === candidate.key,
++          separatorBefore: index === 0 && state.moveUnderOptions?.currentParentKey !== null,
++        })),
++      ]
++    : [];
++
++  const moreChildren: ContextMenuItem<ThreadActionMenuId>[] = [
++    ...(state.supports.settlement
++      ? [
++          state.isSettled
++            ? {
++                id: "unsettle" as const,
++                label: resolve(msg("Un-settle thread")),
++                icon: "circle-check",
++              }
++            : { id: "settle" as const, label: resolve(msg("Settle thread")), icon: "circle-check" },
++        ]
++      : []),
++    ...(state.supports.snooze
++      ? [
++          state.isSnoozed
++            ? { id: "unsnooze" as const, label: resolve(msg("Wake thread")), icon: "clock" }
++            : {
++                id: "snooze" as const,
++                label: resolve(msg("Snooze", { $context: "verb, snooze the thread" })),
++                icon: "clock",
++                disabled: !state.canSnoozeNow,
++                children: [
++                  ...state.snoozePresets.map((preset) => ({
++                    id: `snooze:${preset.id}` as const,
++                    label: preset.label,
++                    detail: preset.whenLabel,
++                  })),
++                  {
++                    id: "snooze:custom" as const,
++                    label: resolve(msg("Custom…")),
++                    separatorBefore: state.snoozePresets.length > 0,
++                  },
++                ],
++              },
++        ]
++      : []),
++    ...(state.supports.autoSettleOptOut
++      ? [
++          {
++            id: "auto-settle" as const,
++            label: resolve(msg("Auto-settle behavior")),
++            icon: "timer",
++            children: [
++              {
++                id: "auto-settle:enabled" as const,
++                label: resolve(msg("Follow settings")),
++                checked: state.autoSettleEnabled,
++              },
++              {
++                id: "auto-settle:disabled" as const,
++                label: resolve(msg("Never", { $context: "auto-settle never" })),
++                checked: !state.autoSettleEnabled,
++              },
++            ],
++          },
++        ]
++      : []),
++    ...(state.supports.titleRegeneration
++      ? [
++          {
++            id: "regenerate-title" as const,
++            label: state.isRegeneratingTitle
++              ? resolve(msg("Regenerating…"))
++              : resolve(msg("Regenerate title")),
++            icon: "refresh-cw",
++            disabled: state.isRegeneratingTitle,
++            separatorBefore: true,
++          },
++        ]
++      : []),
++    ...(state.branch
++      ? [
++          {
++            id: "new-thread-on-branch" as const,
++            label: resolve(msg("New thread on {branch}", { branch: state.branch })),
++            icon: "message-square-plus",
++          },
++        ]
++      : []),
++    ...(state.projectFilter
++      ? [
++          {
++            id: "filter-by-project" as const,
++            label: state.projectFilter.isActive
++              ? resolve(msg("Show all projects"))
++              : resolve(msg("Filter by {project}", { project: state.projectFilter.label })),
++            icon: "folder-tree",
++          },
++        ]
++      : []),
++    ...(state.canTurnIntoProject
++      ? [
++          {
++            id: "turn-into-project" as const,
++            label: resolve(msg("Turn into project")),
++            icon: "folder-plus",
++            disabled: state.isRunning,
++          },
++        ]
++      : []),
++    ...(state.canShareWithGuest
++      ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest")), icon: "user-plus" }]
++      : []),
++    {
++      id: "copy",
++      label: resolve(msg("Copy", { $context: "submenu of things to copy" })),
++      icon: "copy",
++      separatorBefore: true,
++      children: [
++        {
++          id: "copy-path",
++          label: resolve(msg("Path", { $context: "copy the file path" })),
++          icon: "folder",
++        },
++        ...(state.branch
++          ? [
++              {
++                id: "copy-branch" as const,
++                label: resolve(msg("Branch", { $context: "copy the git branch name" })),
++                icon: "git-branch",
++              },
++            ]
++          : []),
++        {
++          id: "copy-thread",
++          label: resolve(msg("Thread", { $context: "copy the thread contents" })),
++          icon: "message-square",
++        },
++        { id: "copy-thread-id", label: resolve(msg("Thread ID")), icon: "hash" },
++      ],
++    },
++    { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },
++  ];
++
++  const items: ContextMenuItem<ThreadActionMenuId>[] = [
++    {
++      id: "open-in",
++      label: resolve(msg("Open in")),
++      children: openInChildren,
++    },
++    ...(state.supports.pinning
++      ? [
++          state.isPinned
++            ? {
++                id: "unpin" as const,
++                label: resolve(msg("Unpin")),
++                detail: "P",
++                separatorBefore: true,
++              }
++            : {
++                id: "pin" as const,
++                label: resolve(msg("Pin")),
++                detail: "P",
++                separatorBefore: true,
++              },
++        ]
++      : []),
++    {
++      id: "mark-unread",
++      label: resolve(msg("Mark as unread")),
++      detail: "U",
++      disabled: !state.hasCompletedRun || state.isRunning,
++      separatorBefore: !state.supports.pinning,
++    },
++    {
++      id: "rename",
++      label: resolve(msg("Rename")),
++      detail: "R",
++      disabled: state.canRename === false,
++    },
++    ...(state.canFork !== false
++      ? [
++          {
++            id: "fork" as const,
++            label: resolve(msg("Fork")),
++            detail: "F",
++          },
++        ]
++      : []),
++    ...(sectionChildren.length > 0
++      ? [
++          {
++            id: "move-to-section" as const,
++            label: resolve(msg("Move to section")),
++            separatorBefore: true,
++            children: sectionChildren,
++          },
++        ]
++      : []),
++    ...(moveUnderChildren.length > 0
++      ? [
++          {
++            id: "move-under" as const,
++            label: resolve(msg("Move under")),
++            separatorBefore: sectionChildren.length === 0,
++            children: moveUnderChildren,
++          },
++        ]
++      : []),
++    {
++      id: "more",
++      label: resolve(msg("More")),
++      children: moreChildren,
++    },
++    {
++      id: "archive",
++      label: resolve(msg("Archive")),
++      detail: "A",
++      disabled: state.isRunning,
++      separatorBefore: true,
++    },
++    {
++      id: "delete",
++      label: resolve(msg("Delete", { $context: "verb, delete the thread" })),
++      detail: "D",
++      destructive: true,
++    },
++  ];
++  const disableRestricted = (
++    entries: readonly ContextMenuItem<ThreadActionMenuId>[],
++  ): readonly ContextMenuItem<ThreadActionMenuId>[] =>
++    entries.map((item) => {
++      const restricted =
++        threadActionRequiresOperate(item.id) &&
++        !(state.canTriage === true && isThreadTriageAction(item.id));
++      return {
++        ...item,
++        ...(restricted ? { disabled: true } : {}),
++        ...(item.children
++          ? {
++              children: restricted
++                ? item.children.map((child) => ({ ...child, disabled: true }))
++                : disableRestricted(item.children),
++            }
++          : {}),
++      };
++    });
++  return state.canOperate ? items : disableRestricted(items);
++}
++
+ export function buildThreadActionMenuItems(
+   state: ThreadActionMenuState,
+   resolve: MessageResolver = m,
+ ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
++  if (state.layout === "claude") {
++    return buildClaudeSidebarThreadMenuItems(state, resolve);
++  }
+   const items: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
+     ...(state.canFind
+       ? [{ id: "find" as const, label: resolve(msg("Find in thread")), icon: "text-search" }]
+diff --git a/apps/web/src/remoteOpen.ts b/apps/web/src/remoteOpen.ts
+index da76b2b595..930a774c62 100644
+--- a/apps/web/src/remoteOpen.ts
++++ b/apps/web/src/remoteOpen.ts
+@@ -123,7 +123,7 @@ function remoteOpenStatesEqual(previous: RemoteOpenState, next: RemoteOpenState)
+ }
+ 
+ // Config pushes recreate presentations; preserve equal resolutions to avoid re-rendering file links.
+-const remoteOpenResolutionAtom = Atom.family((environmentId: EnvironmentId) =>
++export const remoteOpenResolutionAtom = Atom.family((environmentId: EnvironmentId) =>
+   Atom.make((get): RemoteOpenResolution => {
+     const presentation = get(environmentPresentations.presentationAtom(environmentId));
+     const entry = presentation?.entry ?? null;
+diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
+index 4ddab939ab..4d88db021d 100644
+--- a/apps/web/src/routes/__root.tsx
++++ b/apps/web/src/routes/__root.tsx
+@@ -18,6 +18,7 @@ import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
+ import { AppSidebarLayout } from "../components/AppSidebarLayout";
+ import { CommandPalette } from "../components/CommandPalette";
+ import { CustomSnoozeDialogHost } from "../components/CustomSnoozeDialog";
++import { SectionNameDialogHost } from "../components/SectionNameDialog";
+ import { GuestShareDialogHost } from "../components/chat/GuestShareControls";
+ import { UseInAnotherAppDialogHost } from "../components/mcp/UseInAnotherAppDialog";
+ import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";
+@@ -207,6 +208,7 @@ function RootRouteBranch() {
+       <ConfirmDialogHost />
+       <WorktreeLayoutApprovalDialogHost />
+       <CustomSnoozeDialogHost />
++      <SectionNameDialogHost />
+       <GuestShareDialogHost />
+       <ProjectCloneToastCoordinator />
+       <ConnectDeviceApprovalCoordinator />
+diff --git a/apps/web/src/uiStateStore.test.ts b/apps/web/src/uiStateStore.test.ts
+index 5205d37ae3..78f33b80da 100644
+--- a/apps/web/src/uiStateStore.test.ts
++++ b/apps/web/src/uiStateStore.test.ts
+@@ -21,6 +21,7 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
+     projectOrder: [],
+     sidebarProjectScopeKeys: [],
+     threadLastVisitedAtById: {},
++    threadParentByKey: {},
+     defaultAdvertisedEndpointKey: null,
+     pullRequestMergeMethod: "merge",
+     ...overrides,
+@@ -116,6 +117,7 @@ describe("parsePersistedState", () => {
+       threadLastVisitedAtById: {
+         "environment:thread-1": "2026-02-25T12:35:00.000Z",
+       },
++      threadParentByKey: {},
+       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
+       sidebarProjectScopeKeys: [],
+       pullRequestMergeMethod: "merge",
+@@ -186,6 +188,7 @@ describe("uiStateStore persistence", () => {
+       threadLastVisitedAtById: {
+         "environment:thread-1": "2026-02-25T12:35:00.000Z",
+       },
++      threadParentByKey: {},
+       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
+     });
+ 
+@@ -202,6 +205,7 @@ describe("uiStateStore persistence", () => {
+       threadLastVisitedAtById: {
+         "environment:thread-1": "2026-02-25T12:35:00.000Z",
+       },
++      threadParentByKey: {},
+       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
+       sidebarProjectScopeKeys: [],
+       sidebarProjectScopeKey: null,
+diff --git a/apps/web/src/uiStateStore.ts b/apps/web/src/uiStateStore.ts
+index 42b23b0f64..5a96d83ceb 100644
+--- a/apps/web/src/uiStateStore.ts
++++ b/apps/web/src/uiStateStore.ts
+@@ -22,6 +22,7 @@ export interface PersistedUiState {
+   projectExpandedById?: Record<string, boolean>;
+   projectOrder?: string[];
+   threadLastVisitedAtById?: Record<string, string>;
++  threadParentByKey?: Record<string, string>;
+   collapsedProjectCwds?: string[];
+   expandedProjectCwds?: string[];
+   projectOrderCwds?: string[];
+@@ -39,6 +40,7 @@ export interface UiProjectState {
+ 
+ export interface UiThreadState {
+   threadLastVisitedAtById: Record<string, string>;
++  threadParentByKey: Record<string, string>;
+ }
+ 
+ export interface UiEndpointState {
+@@ -57,6 +59,7 @@ const initialState: UiState = {
+   projectOrder: [],
+   sidebarProjectScopeKeys: [],
+   threadLastVisitedAtById: {},
++  threadParentByKey: {},
+   defaultAdvertisedEndpointKey: null,
+   pullRequestMergeMethod: "merge",
+ };
+@@ -97,6 +100,21 @@ function sanitizeOptionalKey(value: unknown): string | null {
+ 
+ const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
+ 
++function sanitizeStringRecord(value: unknown): Record<string, string> {
++  if (!value || typeof value !== "object") {
++    return {};
++  }
++  return Object.fromEntries(
++    Object.entries(value).filter(
++      (entry): entry is [string, string] =>
++        entry[0].length > 0 &&
++        typeof entry[1] === "string" &&
++        entry[1].length > 0 &&
++        entry[0] !== entry[1],
++    ),
++  );
++}
++
+ function sanitizeTimestampRecord(value: unknown): Record<string, string> {
+   if (!value || typeof value !== "object") {
+     return {};
+@@ -140,6 +158,7 @@ export function parsePersistedState(parsed: PersistedUiState): UiState {
+     projectExpandedById,
+     projectOrder,
+     threadLastVisitedAtById: sanitizeTimestampRecord(parsed.threadLastVisitedAtById),
++    threadParentByKey: sanitizeStringRecord(parsed.threadParentByKey),
+     defaultAdvertisedEndpointKey: sanitizeOptionalKey(parsed.defaultAdvertisedEndpointKey),
+     sidebarProjectScopeKeys: sanitizeStringArray(
+       parsed.sidebarProjectScopeKeys ?? [parsed.sidebarProjectScopeKey],
+@@ -183,6 +202,7 @@ export function persistState(state: UiState): void {
+         projectExpandedById: state.projectExpandedById,
+         projectOrder: state.projectOrder,
+         threadLastVisitedAtById: state.threadLastVisitedAtById,
++        threadParentByKey: state.threadParentByKey,
+         defaultAdvertisedEndpointKey: state.defaultAdvertisedEndpointKey,
+         sidebarProjectScopeKeys: state.sidebarProjectScopeKeys,
+         // Older clients read only this field.
+@@ -374,9 +394,41 @@ export function setProjectOrder(state: UiState, projectOrder: readonly string[])
+   };
+ }
+ 
++export function setThreadParent(
++  state: UiState,
++  childKey: string,
++  parentKey: string | null,
++): UiState {
++  if (childKey.length === 0) return state;
++  if (parentKey === null || parentKey.length === 0) {
++    if (!(childKey in state.threadParentByKey)) return state;
++    const next = { ...state.threadParentByKey };
++    delete next[childKey];
++    return { ...state, threadParentByKey: next };
++  }
++  if (parentKey === childKey) return state;
++  // Prevent cycles by walking up the proposed parent's ancestors.
++  let cursor: string | undefined = parentKey;
++  const visited = new Set<string>([childKey]);
++  while (cursor !== undefined) {
++    if (visited.has(cursor)) return state;
++    visited.add(cursor);
++    cursor = state.threadParentByKey[cursor];
++  }
++  if (state.threadParentByKey[childKey] === parentKey) return state;
++  return {
++    ...state,
++    threadParentByKey: {
++      ...state.threadParentByKey,
++      [childKey]: parentKey,
++    },
++  };
++}
++
+ interface UiStateStore extends UiState {
+   markThreadVisited: (threadId: string, visitedAt: string) => void;
+   markThreadUnread: (threadId: string, latestTurnCompletedAt: string | null | undefined) => void;
++  setThreadParent: (childKey: string, parentKey: string | null) => void;
+   setDefaultAdvertisedEndpointKey: (key: string | null) => void;
+   setSidebarProjectScopeKeys: (projectKeys: readonly string[]) => void;
+   setPullRequestMergeMethod: (method: PullRequestMergeMethod) => void;
+@@ -395,6 +447,8 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
+     set((state) => markThreadVisited(state, threadId, visitedAt)),
+   markThreadUnread: (threadId, latestTurnCompletedAt) =>
+     set((state) => markThreadUnread(state, threadId, latestTurnCompletedAt)),
++  setThreadParent: (childKey, parentKey) =>
++    set((state) => setThreadParent(state, childKey, parentKey)),
+   setDefaultAdvertisedEndpointKey: (key) =>
+     set((state) => setDefaultAdvertisedEndpointKey(state, key)),
+   setSidebarProjectScopeKeys: (projectKeys) =>
+diff --git a/packages/client-runtime/src/operations/commands.ts b/packages/client-runtime/src/operations/commands.ts
+index 17d6264c40..002aaf60d1 100644
+--- a/packages/client-runtime/src/operations/commands.ts
++++ b/packages/client-runtime/src/operations/commands.ts
+@@ -1132,6 +1132,22 @@ export const forkThreadFromRun = Effect.fn("EnvironmentCommands.forkThreadFromRu
+   });
+ });
+ 
++/** Forks the thread's latest stable point into a new regular top-level thread. */
++export const forkThreadLatest = Effect.fn("EnvironmentCommands.forkThreadLatest")(function* (
++  input: ForkSideChatInput,
++) {
++  return yield* dispatch({
++    type: "thread.fork",
++    commandId: yield* allocateCommandId(input),
++    createdBy: "user",
++    creationSource: input.creationSource ?? "web",
++    sourceThreadId: input.sourceThreadId,
++    targetThreadId: input.targetThreadId,
++    sourcePoint: { type: "latest_stable" },
++    ...(input.title === undefined ? {} : { title: input.title }),
++  });
++});
++
+ /** Forks the thread's latest stable point into a hidden side chat; works while it runs. */
+ export const forkSideChat = Effect.fn("EnvironmentCommands.forkSideChat")(function* (
+   input: ForkSideChatInput,
+diff --git a/packages/client-runtime/src/state/threadCommands.ts b/packages/client-runtime/src/state/threadCommands.ts
+index d60c433f5b..46697a0b57 100644
+--- a/packages/client-runtime/src/state/threadCommands.ts
++++ b/packages/client-runtime/src/state/threadCommands.ts
+@@ -36,6 +36,7 @@ import {
+   interruptThreadTurn,
+   forkSideChat,
+   forkThreadFromRun,
++  forkThreadLatest,
+   markThreadUnread,
+   mergeThreadBack,
+   promoteQueuedRun,
+@@ -448,6 +449,15 @@ export function createThreadEnvironmentAtoms<R, E>(
+         key: ({ environmentId, input }) => JSON.stringify([environmentId, input.sourceThreadId]),
+       },
+     }),
++    forkLatest: createEnvironmentCommand(runtime, {
++      label: "environment-data:commands:thread:fork-latest",
++      execute: forkThreadLatest,
++      scheduler,
++      concurrency: {
++        mode: "serial",
++        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.sourceThreadId]),
++      },
++    }),
+     forkSideChat: createEnvironmentCommand(runtime, {
+       label: "environment-data:commands:thread:fork-side-chat",
+       execute: forkSideChat,
+-- 
+2.43.0
+

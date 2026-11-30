@@ -1,0 +1,1197 @@
+From 83304ba1e44653cd30fd91b6b0a5f85140338e0f Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:15 +0000
+Subject: [PATCH 12/33] t3-ava: compact single-line pill composer and bottom
+
+---
+ apps/web/src/components/ChatView.tsx          |   3 +
+ apps/web/src/components/chat/ChatComposer.tsx | 477 ++++++++++--------
+ .../chat/ComposerAttachmentStrip.tsx          |  18 +-
+ .../components/chat/ComposerControlsBar.tsx   |  10 +-
+ .../chat/ComposerStatusStrip.logic.test.ts    |  85 ++++
+ .../chat/ComposerStatusStrip.logic.ts         |  58 +++
+ .../components/chat/ComposerStatusStrip.tsx   | 218 ++++++++
+ .../src/components/chat/ComposerSurface.tsx   |   4 +
+ .../settings/AppearanceSettingsPanel.tsx      |  28 +
+ .../components/settings/SettingsPanels.tsx    |   4 +
+ .../src/components/settings/settingsSearch.ts |   6 +
+ packages/contracts/src/settings.ts            |   2 +
+ 12 files changed, 697 insertions(+), 216 deletions(-)
+ create mode 100644 apps/web/src/components/chat/ComposerStatusStrip.logic.test.ts
+ create mode 100644 apps/web/src/components/chat/ComposerStatusStrip.logic.ts
+ create mode 100644 apps/web/src/components/chat/ComposerStatusStrip.tsx
+
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index d2727cd8ae..6dee872353 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -3984,6 +3984,9 @@ export default function ChatView(props: ChatViewProps) {
+                                 getShortcutContext={getShortcutContextStable}
+                                 terminalOpen={Boolean(terminalUiState.terminalOpen)}
+                                 gitCwd={gitCwd}
++                                activeBranch={activeThreadBranch}
++                                contextWindow={activeContextWindow}
++                                onToggleContextDetails={toggleRightPanelStable}
+                                 pullRequestProjectId={
+                                   supportsPullRequests ? (activeProject?.id ?? null) : null
+                                 }
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 4c521a71e5..10691db5dc 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -128,7 +128,9 @@ import {
+   reconcileAttachmentContextReferences,
+   useRetainedContextPayloads,
+ } from "./composerContextUndo";
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+ import { ComposerBanner } from "./ComposerBanner";
++import { ComposerStatusStrip } from "./ComposerStatusStrip";
+ import { ComposerSurface } from "./ComposerSurface";
+ import { CollapsedComposerPromptPreview } from "./CollapsedComposerPromptPreview";
+ import { ComposerBannerStack, type ComposerBannerStackItem } from "./ComposerBannerStack";
+@@ -454,6 +456,9 @@ export interface ChatComposerProps {
+   getShortcutContext: (eventTarget: EventTarget | null) => ShortcutMatchContext;
+   terminalOpen: boolean;
+   gitCwd: string | null;
++  activeBranch?: string | null | undefined;
++  contextWindow?: ContextWindowSnapshot | null | undefined;
++  onToggleContextDetails?: (() => void) | undefined;
+   pullRequestProjectId: ProjectId | null;
+   pullRequestRepository: string | null;
+   threadPullRequests: ReadonlyArray<ThreadPullRequestLink> | undefined;
+@@ -2668,6 +2673,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   });
+   const hasBlockingComposerTopDrawer = pendingUserInputs.length > 0;
+   const composerControlsCollapsed = isComposerCollapsedMobile;
++  const useCompactPillComposer =
++    settings.compactComposerEnabled &&
++    !isComposerCollapsedMobile &&
++    !dictationTakesFooter &&
++    pendingUserInputs.length === 0;
+   // The collapsed mobile web composer keeps a second controls row inside the card.
+   const showInlineRestingControls = isComposerCollapsedMobile;
+   const composerControlsHidden = showInlineRestingControls && !restingControlsVisible;
+@@ -2729,6 +2739,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+         composerControlsCollapsed={composerControlsCollapsed}
+         effortDisplay={settings.effortDisplay}
+         permissionsShownInStrip={props.permissionsShownInStrip}
++        alwaysShowPermissions={useCompactPillComposer}
++        compactSize={useCompactPillComposer}
+         composerControlsHidden={composerMenusClosed}
+         restingHiddenBlockCount={restingHiddenBlockCount}
+         iconOnlyBlockCount={iconOnlyBlockCount}
+@@ -3644,8 +3656,90 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       />
+     ) : null;
+   const composerAttachButton = showComposerAttachAction ? (
+-    <ComposerAttachButton onOpenPicker={() => composerAttachInputRef.current?.click()} />
++    <ComposerAttachButton
++      onOpenPicker={() => composerAttachInputRef.current?.click()}
++      icon={useCompactPillComposer ? "plus" : "paperclip"}
++    />
+   ) : null;
++  const composerPrimaryActions = (
++    <ComposerFooterPrimaryActions
++      // Stop state belongs to one thread; the composer stays mounted across threads.
++      key={`${environmentId}:${activeThreadId ?? "new"}`}
++      compact={isComposerPrimaryActionsCompact}
++      canOperateThread={canOperateThread}
++      pendingAction={pendingPrimaryAction}
++      isRunning={(phase === "running" || phase === "connecting") && !draftRunsLocally}
++      canInterrupt={canInterrupt}
++      runId={activeThread?.runtime?.activeRunId ?? null}
++      followUpBehavior={followUpBehavior}
++      canSteer={canSteer}
++      alternateShortcutLabel={shortcutLabelForCommand(keybindings, "composer.sendAlternate", {
++        context: {
++          composerFocus: true,
++          draftThreadRoute: routeKind === "draft",
++          turnRunning: true,
++          composerRequiresModifier: composerRequiresModifier(settings.sendShortcut, prompt),
++        },
++      })}
++      voiceInputActive={voiceInputActive}
++      isSendBusy={isSendBusy}
++      isSendHeld={composerSendHeld}
++      sendDisabledReason={primaryActionSendDisabledReason}
++      isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
++      isPreparingWorktree={isPreparingWorktree}
++      hasSendableContent={hasMessageToSend || voiceInputActive}
++      canResume={showResumeAction}
++      preserveComposerFocusOnPointerDown={isMobileViewport}
++      isEditingQueuedMessage={isEditingQueuedMessage}
++      onSubmitMessage={handleSubmitMessageStable}
++      onResume={onResume}
++      onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
++      onInterrupt={handleInterruptPrimaryActionStable}
++      compactBeforeSendTokens={props.resumeCompactionTokens}
++      hideCompactToggle={dictationTakesFooter}
++      keepFullHistory={props.keepFullHistory}
++      onToggleKeepFullHistory={props.onToggleKeepFullHistory}
++    >
++      {speechInput.available ? (
++        <>
++          <ComposerSpeechRecordingPill
++            state={speechInput.state}
++            progress={null}
++            finishShortcutLabel={dictationShortcutLabel}
++            cancelShortcutLabel="Esc"
++            level={speechInput.level}
++            recordingStartedAt={speechInput.recordingStartedAt}
++            disabled={dictationDisabled}
++            onStart={() => void speechInput.start()}
++            onStop={() => void speechInput.stop()}
++            onCancel={() => speechInput.cancel()}
++            onSkipPostProcessing={() => speechInput.skipPostProcessing()}
++          />
++          <ComposerSpeechButton
++            state={speechInput.state}
++            shortcutLabel={dictationShortcutLabel}
++            disabled={dictationDisabled}
++            onStart={() => void speechInput.start()}
++          />
++        </>
++      ) : null}
++      <VoiceInputSetup
++        environmentId={speechInput.transcriptionEnvironmentId}
++        open={speechInput.setup.open}
++        step={speechInput.setup.step}
++        status={speechInput.status}
++        model={speechInput.setup.model}
++        language={speechInput.setup.language}
++        downloading={speechInput.setup.downloading}
++        error={speechInput.setup.error}
++        onOpenChange={speechInput.setup.setOpen}
++        onRetryCatalog={speechInput.setup.retryCatalog}
++        onDownload={() => void speechInput.setup.download()}
++        onCancelDownload={() => void speechInput.setup.cancelDownload()}
++        onStartRecording={() => void speechInput.setup.startRecording()}
++      />
++    </ComposerFooterPrimaryActions>
++  );
+   return (
+     <form
+       ref={composerFormRef}
+@@ -3757,6 +3851,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+         <ComposerSurface.Main
+           ref={composerMainSurfaceRef}
+           data-inline-resting-controls="true"
++          data-composer-pill={useCompactPillComposer ? "true" : undefined}
+           className={composerProviderState.composerFrameClassName}
+         >
+           <div
+@@ -3764,7 +3859,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+             data-chat-composer-surface="true"
+             data-chat-composer-mobile-collapsed={isComposerCollapsedMobile ? "true" : "false"}
+             className={cn(
+-              "rounded-2xl transition-[background-color] duration-200",
++              useCompactPillComposer ? "rounded-3xl" : "rounded-2xl",
++              "transition-[background-color] duration-200",
+               "in-data-[thread-context-over]:bg-accent/45 in-data-[thread-context-over]:ring-1 in-data-[thread-context-over]:ring-inset in-data-[thread-context-over]:ring-primary/70",
+               isDragOverComposer ? "bg-accent/45 ring-1 ring-inset ring-primary/70" : null,
+               projectSelectionRequired ? "opacity-75" : null,
+@@ -3860,8 +3956,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+               }}
+               data-chat-composer-body="true"
+               className={cn(
+-                "relative px-4 pb-2",
+-                "pt-3.5 sm:pt-4",
++                "relative",
++                useCompactPillComposer ? "px-2.5 py-1.5" : "px-4 pt-3.5 pb-2 sm:pt-4",
+                 isComposerCollapsedMobile && "hidden",
+               )}
+             >
+@@ -3912,137 +4008,168 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                 />
+               </DeferredComposerCommandMenuLayer>
+ 
+-              {!isComposerCollapsedMobile &&
+-                activeEditingQueuedAttachments !== null &&
+-                activeEditingQueuedAttachments.length > 0 && (
+-                  <ComposerQueuedAttachmentRow
+-                    attachments={activeEditingQueuedAttachments}
+-                    onRemove={onRemoveEditingQueuedAttachment}
+-                  />
+-                )}
++              <div className={useCompactPillComposer ? "px-1.5" : undefined}>
++                {!isComposerCollapsedMobile &&
++                  activeEditingQueuedAttachments !== null &&
++                  activeEditingQueuedAttachments.length > 0 && (
++                    <ComposerQueuedAttachmentRow
++                      attachments={activeEditingQueuedAttachments}
++                      onRemove={onRemoveEditingQueuedAttachment}
++                    />
++                  )}
+ 
+-              {composerAttachmentMediaRow}
++                {composerAttachmentMediaRow}
+ 
+-              {composerAttachmentFileList}
++                {composerAttachmentFileList}
++              </div>
+ 
+               <div
+                 className={cn(
+-                  "relative transition-opacity duration-150",
+-                  composerSendHeld && "opacity-65",
++                  useCompactPillComposer
++                    ? "flex min-w-0 items-end gap-1.5"
++                    : "relative transition-opacity duration-150",
++                  !useCompactPillComposer && composerSendHeld && "opacity-65",
+                 )}
+               >
+-                {previewFile ? (
+-                  <ComposerFilePreviewDialog
+-                    file={previewFile}
+-                    onRemove={removeComposerFileFromDraft}
+-                    onPreviewFileIdChange={setPreviewFileId}
+-                  />
++                {useCompactPillComposer && composerAttachButton ? (
++                  <div className="shrink-0 pb-0.5">{composerAttachButton}</div>
+                 ) : null}
+-                <ComposerContextActionsContext value={composerContextActions}>
+-                  <ComposerPromptEditor
+-                    draftKey={composerDraftTargetKey}
+-                    // Switching threads lands focus here, so the label names the thread.
+-                    ariaLabel={
+-                      activeThread
+-                        ? gt("Message {title}", { title: activeThread.title })
+-                        : gt("Message", { $context: "noun, label of the message input" })
+-                    }
+-                    suggestionListId={composerSuggestionListId}
+-                    activeSuggestionId={
+-                      composerSuggestionListVisible && activeComposerMenuItem
+-                        ? composerSuggestionOptionId(
+-                            composerSuggestionListId,
+-                            activeComposerMenuItem.id,
+-                          )
+-                        : undefined
+-                    }
+-                    editorRef={composerEditorRef}
+-                    richTextEnabled={settings.composerRichTextEnabled}
+-                    literalText={isLiteralPendingAnswer}
+-                    isPathQueryActive={isPathQueryActiveStable}
+-                    value={activePendingProgress ? activePendingProgress.customAnswer : prompt}
+-                    cursor={composerCursor}
+-                    contextRecords={composerContextRecords}
+-                    buildContextClipboardFragment={buildContextClipboardFragmentStable}
+-                    importContextFragment={importContextFragmentStable}
+-                    skills={selectedProviderSkills}
+-                    className={cn(showMobilePendingAnswerActions && "max-sm:pb-12")}
+-                    onChange={onPromptChangeStable}
+-                    onCommandKeyDown={onComposerCommandKeyStable}
+-                    onPageScrollKeyDown={onPageScrollKeyDown}
+-                    onPageScrollKeyUp={onPageScrollKeyUp}
+-                    onPageScrollRelease={onPageScrollRelease}
+-                    onCitationSubmitAndSend={submitCitationAndSendStable}
+-                    onCitationDraftSave={saveCitationDraftToPromptStable}
+-                    onPaste={onComposerPasteStable}
+-                    placeholder={
+-                      isComposerApprovalState
+-                        ? activePendingApproval?.supportsFeedback
+-                          ? gt("Send feedback to decline this request")
+-                          : gt("Send a message to decline and redirect the agent")
+-                        : activePendingProgress
+-                          ? isChoiceOnlyPendingQuestion
+-                            ? gt("Choose an option above")
+-                            : activePendingProgress.activeQuestion?.options.length === 0
+-                              ? gt("Type your answer")
+-                              : gt(
+-                                  "Type your own answer, or leave this blank to use the selected option",
+-                                )
+-                          : projectSelectionRequired
+-                            ? gt("Choose a project above to start a thread")
+-                            : showProviderUnavailable
+-                              ? gt("Enable a provider in Settings to send a message")
+-                              : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
+-                    }
+-                    placeholderSuffix={
+-                      offeredPromptSuggestion !== null ? (
+-                        // The placeholder ignores pointer events so clicks reach the editor; only this hint opts back in.
+-                        <button
+-                          type="button"
+-                          tabIndex={-1}
+-                          aria-label={gt("Use suggested prompt")}
+-                          className="pointer-events-auto ml-2 inline-flex cursor-pointer rounded align-[1px] [&:hover_kbd]:text-foreground"
+-                          onPointerDown={(event) => event.preventDefault()}
+-                          onClick={() => {
+-                            const accepted = promptSuggestionToAccept(
+-                              offeredPromptSuggestion,
+-                              promptRef.current,
+-                            );
+-                            if (accepted !== null) applyPromptReplacementStable(0, 0, accepted);
+-                          }}
+-                        >
+-                          <Kbd variant="outline">⇥ Tab</Kbd>
+-                        </button>
+-                      ) : undefined
+-                    }
+-                    disabled={
+-                      projectSelectionRequired ||
+-                      isChoiceOnlyPendingQuestion ||
+-                      activePendingIsResponding ||
+-                      speechInput.freezesEditor
+-                    }
+-                  />
+-                </ComposerContextActionsContext>
+-                {showMobilePendingAnswerActions ? (
++                <div
++                  className={cn(
++                    useCompactPillComposer
++                      ? "relative min-w-0 flex-1 px-1 py-1.5 transition-opacity duration-150"
++                      : "relative",
++                    useCompactPillComposer && composerSendHeld && "opacity-65",
++                  )}
++                >
++                  {previewFile ? (
++                    <ComposerFilePreviewDialog
++                      file={previewFile}
++                      onRemove={removeComposerFileFromDraft}
++                      onPreviewFileIdChange={setPreviewFileId}
++                    />
++                  ) : null}
++                  <ComposerContextActionsContext value={composerContextActions}>
++                    <ComposerPromptEditor
++                      draftKey={composerDraftTargetKey}
++                      // Switching threads lands focus here, so the label names the thread.
++                      ariaLabel={
++                        activeThread
++                          ? gt("Message {title}", { title: activeThread.title })
++                          : gt("Message", { $context: "noun, label of the message input" })
++                      }
++                      suggestionListId={composerSuggestionListId}
++                      activeSuggestionId={
++                        composerSuggestionListVisible && activeComposerMenuItem
++                          ? composerSuggestionOptionId(
++                              composerSuggestionListId,
++                              activeComposerMenuItem.id,
++                            )
++                          : undefined
++                      }
++                      editorRef={composerEditorRef}
++                      richTextEnabled={settings.composerRichTextEnabled}
++                      literalText={isLiteralPendingAnswer}
++                      isPathQueryActive={isPathQueryActiveStable}
++                      value={activePendingProgress ? activePendingProgress.customAnswer : prompt}
++                      cursor={composerCursor}
++                      contextRecords={composerContextRecords}
++                      buildContextClipboardFragment={buildContextClipboardFragmentStable}
++                      importContextFragment={importContextFragmentStable}
++                      skills={selectedProviderSkills}
++                      className={cn(
++                        useCompactPillComposer && "min-h-[calc(1lh+--spacing(2))]",
++                        showMobilePendingAnswerActions && "max-sm:pb-12",
++                      )}
++                      onChange={onPromptChangeStable}
++                      onCommandKeyDown={onComposerCommandKeyStable}
++                      onPageScrollKeyDown={onPageScrollKeyDown}
++                      onPageScrollKeyUp={onPageScrollKeyUp}
++                      onPageScrollRelease={onPageScrollRelease}
++                      onCitationSubmitAndSend={submitCitationAndSendStable}
++                      onCitationDraftSave={saveCitationDraftToPromptStable}
++                      onPaste={onComposerPasteStable}
++                      placeholder={
++                        isComposerApprovalState
++                          ? activePendingApproval?.supportsFeedback
++                            ? gt("Send feedback to decline this request")
++                            : gt("Send a message to decline and redirect the agent")
++                          : activePendingProgress
++                            ? isChoiceOnlyPendingQuestion
++                              ? gt("Choose an option above")
++                              : activePendingProgress.activeQuestion?.options.length === 0
++                                ? gt("Type your answer")
++                                : gt(
++                                    "Type your own answer, or leave this blank to use the selected option",
++                                  )
++                            : projectSelectionRequired
++                              ? gt("Choose a project above to start a thread")
++                              : showProviderUnavailable
++                                ? gt("Enable a provider in Settings to send a message")
++                                : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
++                      }
++                      placeholderSuffix={
++                        offeredPromptSuggestion !== null ? (
++                          // The placeholder ignores pointer events so clicks reach the editor; only this hint opts back in.
++                          <button
++                            type="button"
++                            tabIndex={-1}
++                            aria-label={gt("Use suggested prompt")}
++                            className="pointer-events-auto ml-2 inline-flex cursor-pointer rounded align-[1px] [&:hover_kbd]:text-foreground"
++                            onPointerDown={(event) => event.preventDefault()}
++                            onClick={() => {
++                              const accepted = promptSuggestionToAccept(
++                                offeredPromptSuggestion,
++                                promptRef.current,
++                              );
++                              if (accepted !== null) applyPromptReplacementStable(0, 0, accepted);
++                            }}
++                          >
++                            <Kbd variant="outline">⇥ Tab</Kbd>
++                          </button>
++                        ) : undefined
++                      }
++                      disabled={
++                        projectSelectionRequired ||
++                        isChoiceOnlyPendingQuestion ||
++                        activePendingIsResponding ||
++                        speechInput.freezesEditor
++                      }
++                    />
++                  </ComposerContextActionsContext>
++                  {showMobilePendingAnswerActions ? (
++                    <div
++                      data-chat-composer-mobile-pending-actions="true"
++                      className="absolute bottom-0 right-0 flex items-center justify-end gap-1"
++                    >
++                      <ComposerPrimaryActions
++                        compact
++                        canOperateThread={canOperateThread}
++                        pendingAction={pendingPrimaryAction}
++                        isRunning={false}
++                        canInterrupt={false}
++                        isSendBusy={isSendBusy}
++                        sendDisabledReason={primaryActionSendDisabledReason}
++                        isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
++                        isPreparingWorktree={false}
++                        hasSendableContent={false}
++                        preserveComposerFocusOnPointerDown
++                        onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
++                        onInterrupt={handleInterruptPrimaryActionStable}
++                      />
++                    </div>
++                  ) : null}
++                </div>
++                {useCompactPillComposer ? (
+                   <div
+-                    data-chat-composer-mobile-pending-actions="true"
+-                    className="absolute bottom-0 right-0 flex items-center justify-end gap-1"
++                    data-chat-composer-actions="right"
++                    data-chat-composer-transition-actions="true"
++                    data-chat-composer-primary-actions-compact={
++                      isComposerPrimaryActionsCompact ? "true" : "false"
++                    }
++                    className="flex shrink-0 flex-nowrap items-center justify-end gap-1.5 pb-0.5"
+                   >
+-                    <ComposerPrimaryActions
+-                      compact
+-                      canOperateThread={canOperateThread}
+-                      pendingAction={pendingPrimaryAction}
+-                      isRunning={false}
+-                      canInterrupt={false}
+-                      isSendBusy={isSendBusy}
+-                      sendDisabledReason={primaryActionSendDisabledReason}
+-                      isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
+-                      isPreparingWorktree={false}
+-                      hasSendableContent={false}
+-                      preserveComposerFocusOnPointerDown
+-                      onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
+-                      onInterrupt={handleInterruptPrimaryActionStable}
+-                    />
++                    {composerPrimaryActions}
+                   </div>
+                 ) : null}
+               </div>
+@@ -4065,7 +4192,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+               </div>
+             ) : null}
+ 
+-            {isComposerCollapsedMobile && speechInput.state.phase === "idle" ? null : (
++            {useCompactPillComposer ||
++            (isComposerCollapsedMobile && speechInput.state.phase === "idle") ? null : (
+               <div
+                 data-chat-composer-footer="true"
+                 className={cn(
+@@ -4098,90 +4226,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                   >
+                     {composerControls}
+                   </div>
+-                  <ComposerFooterPrimaryActions
+-                    // Stop state belongs to one thread; the composer stays mounted across threads.
+-                    key={`${environmentId}:${activeThreadId ?? "new"}`}
+-                    compact={isComposerPrimaryActionsCompact}
+-                    canOperateThread={canOperateThread}
+-                    pendingAction={pendingPrimaryAction}
+-                    isRunning={(phase === "running" || phase === "connecting") && !draftRunsLocally}
+-                    canInterrupt={canInterrupt}
+-                    runId={activeThread?.runtime?.activeRunId ?? null}
+-                    followUpBehavior={followUpBehavior}
+-                    canSteer={canSteer}
+-                    alternateShortcutLabel={shortcutLabelForCommand(
+-                      keybindings,
+-                      "composer.sendAlternate",
+-                      {
+-                        context: {
+-                          composerFocus: true,
+-                          draftThreadRoute: routeKind === "draft",
+-                          turnRunning: true,
+-                          composerRequiresModifier: composerRequiresModifier(
+-                            settings.sendShortcut,
+-                            prompt,
+-                          ),
+-                        },
+-                      },
+-                    )}
+-                    voiceInputActive={voiceInputActive}
+-                    isSendBusy={isSendBusy}
+-                    isSendHeld={composerSendHeld}
+-                    sendDisabledReason={primaryActionSendDisabledReason}
+-                    isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
+-                    isPreparingWorktree={isPreparingWorktree}
+-                    hasSendableContent={hasMessageToSend || voiceInputActive}
+-                    canResume={showResumeAction}
+-                    preserveComposerFocusOnPointerDown={isMobileViewport}
+-                    isEditingQueuedMessage={isEditingQueuedMessage}
+-                    onSubmitMessage={handleSubmitMessageStable}
+-                    onResume={onResume}
+-                    onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
+-                    onInterrupt={handleInterruptPrimaryActionStable}
+-                    compactBeforeSendTokens={props.resumeCompactionTokens}
+-                    hideCompactToggle={dictationTakesFooter}
+-                    keepFullHistory={props.keepFullHistory}
+-                    onToggleKeepFullHistory={props.onToggleKeepFullHistory}
+-                  >
+-                    {speechInput.available ? (
+-                      <>
+-                        <ComposerSpeechRecordingPill
+-                          state={speechInput.state}
+-                          progress={null}
+-                          finishShortcutLabel={dictationShortcutLabel}
+-                          cancelShortcutLabel="Esc"
+-                          level={speechInput.level}
+-                          recordingStartedAt={speechInput.recordingStartedAt}
+-                          disabled={dictationDisabled}
+-                          onStart={() => void speechInput.start()}
+-                          onStop={() => void speechInput.stop()}
+-                          onCancel={() => speechInput.cancel()}
+-                          onSkipPostProcessing={() => speechInput.skipPostProcessing()}
+-                        />
+-                        <ComposerSpeechButton
+-                          state={speechInput.state}
+-                          shortcutLabel={dictationShortcutLabel}
+-                          disabled={dictationDisabled}
+-                          onStart={() => void speechInput.start()}
+-                        />
+-                      </>
+-                    ) : null}
+-                    <VoiceInputSetup
+-                      environmentId={speechInput.transcriptionEnvironmentId}
+-                      open={speechInput.setup.open}
+-                      step={speechInput.setup.step}
+-                      status={speechInput.status}
+-                      model={speechInput.setup.model}
+-                      language={speechInput.setup.language}
+-                      downloading={speechInput.setup.downloading}
+-                      error={speechInput.setup.error}
+-                      onOpenChange={speechInput.setup.setOpen}
+-                      onRetryCatalog={speechInput.setup.retryCatalog}
+-                      onDownload={() => void speechInput.setup.download()}
+-                      onCancelDownload={() => void speechInput.setup.cancelDownload()}
+-                      onStartRecording={() => void speechInput.setup.startRecording()}
+-                    />
+-                  </ComposerFooterPrimaryActions>
++                  {composerPrimaryActions}
+                 </div>
+               </div>
+             )}
+@@ -4208,6 +4253,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+             ) : null}
+           </div>
+         </ComposerSurface.Main>
++        {useCompactPillComposer ? (
++          <ComposerStatusStrip
++            branch={props.activeBranch ?? null}
++            hideBranch={props.permissionsShownInStrip}
++            workspaceCwd={gitCwd}
++            contextWindow={props.contextWindow ?? null}
++            onToggleContextDetails={props.onToggleContextDetails}
++            controls={composerControls}
++            attachControls={attachExpandedComposerControls}
++            hideControls={dictationTakesFooter}
++          />
++        ) : null}
+       </div>
+     </form>
+   );
+diff --git a/apps/web/src/components/chat/ComposerAttachmentStrip.tsx b/apps/web/src/components/chat/ComposerAttachmentStrip.tsx
+index 5d1ab5e71b..08dd4b6a4b 100644
+--- a/apps/web/src/components/chat/ComposerAttachmentStrip.tsx
++++ b/apps/web/src/components/chat/ComposerAttachmentStrip.tsx
+@@ -7,7 +7,7 @@ import type {
+ } from "@t3tools/contracts";
+ import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+ import { T, useGT, useMessages } from "gt-react";
+-import { CircleAlertIcon, ImageIcon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
++import { CircleAlertIcon, ImageIcon, PaperclipIcon, PlayIcon, PlusIcon, XIcon } from "lucide-react";
+ import { type ComponentProps, type Ref, useLayoutEffect, useRef } from "react";
+ 
+ import {
+@@ -750,7 +750,13 @@ export function ComposerAttachInput({
+   );
+ }
+ 
+-export function ComposerAttachButton({ onOpenPicker }: { readonly onOpenPicker: () => void }) {
++export function ComposerAttachButton({
++  onOpenPicker,
++  icon = "paperclip",
++}: {
++  readonly onOpenPicker: () => void;
++  readonly icon?: "paperclip" | "plus";
++}) {
+   const gt = useGT();
+   return (
+     <SharedTooltipTrigger
+@@ -770,8 +776,12 @@ export function ComposerAttachButton({ onOpenPicker }: { readonly onOpenPicker:
+         </>
+       }
+     >
+-      {/* The clip's weight sits in its upper loop; 1px down reads as centered on the row. */}
+-      <PaperclipIcon className="translate-y-px" />
++      {icon === "plus" ? (
++        <PlusIcon className="size-4.5" />
++      ) : (
++        /* The clip's weight sits in its upper loop; 1px down reads as centered on the row. */
++        <PaperclipIcon className="translate-y-px" />
++      )}
+     </SharedTooltipTrigger>
+   );
+ }
+diff --git a/apps/web/src/components/chat/ComposerControlsBar.tsx b/apps/web/src/components/chat/ComposerControlsBar.tsx
+index 0688cdfe2b..d4cae57b5e 100644
+--- a/apps/web/src/components/chat/ComposerControlsBar.tsx
++++ b/apps/web/src/components/chat/ComposerControlsBar.tsx
+@@ -57,6 +57,10 @@ export function ComposerControlsBar(props: {
+   effortDisplay: EffortDisplay;
+   /** The strip under a new thread names the permissions, so the row does not repeat them. */
+   permissionsShownInStrip: boolean;
++  /** Keep the permissions label visible even when matching the user default (compact status bar). */
++  alwaysShowPermissions?: boolean;
++  /** Render controls in compact xs density (used in the bottom status strip). */
++  compactSize?: boolean;
+   compatibleRuntimeMode: RuntimeMode;
+   defaultRuntimeMode: RuntimeMode | undefined;
+   compatibleRuntimeModeOptions: ReadonlyArray<RuntimeModeOption>;
+@@ -141,11 +145,13 @@ export function ComposerControlsBar(props: {
+     overflowShowsPermissions,
+     pickerOwnsModeShortcut,
+   } = resolveComposerControlsOwnership({
+-    matchesDefault: accessMatchesDefault || props.permissionsShownInStrip,
++    matchesDefault: props.alwaysShowPermissions
++      ? props.permissionsShownInStrip
++      : accessMatchesDefault || props.permissionsShownInStrip,
+     collapsed: composerControlsCollapsed,
+     measuredHiddenBlockCount,
+   });
+-  const controlSize = composerControlsCollapsed ? "xs" : "sm";
++  const controlSize = composerControlsCollapsed || props.compactSize ? "xs" : "sm";
+   const gt = useGT();
+   const m = useMessages();
+   const applyThreadModelPick = useApplyThreadModelPick();
+diff --git a/apps/web/src/components/chat/ComposerStatusStrip.logic.test.ts b/apps/web/src/components/chat/ComposerStatusStrip.logic.test.ts
+new file mode 100644
+index 0000000000..2ac74a40b3
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerStatusStrip.logic.test.ts
+@@ -0,0 +1,85 @@
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
++import { describe, expect, it } from "vite-plus/test";
++
++import {
++  deriveComposerContextIndicator,
++  formatShortWorkspacePath,
++} from "./ComposerStatusStrip.logic";
++
++describe("formatShortWorkspacePath", () => {
++  it("replaces Linux and macOS home prefixes with tilde", () => {
++    expect(formatShortWorkspacePath("/home/dev/project-alpha")).toBe("~/project-alpha");
++    expect(formatShortWorkspacePath("/home/dev/")).toBe("~");
++    expect(formatShortWorkspacePath("/Users/alice/dev/app/")).toBe("~/dev/app");
++  });
++
++  it("replaces Windows user home prefixes with tilde", () => {
++    expect(formatShortWorkspacePath("C:\\Users\\alice\\repo")).toBe("~/repo");
++  });
++
++  it("preserves non-home paths and returns null for empty input", () => {
++    expect(formatShortWorkspacePath("/work/alpha")).toBe("/work/alpha");
++    expect(formatShortWorkspacePath("/")).toBe("/");
++    expect(formatShortWorkspacePath("   ")).toBeNull();
++    expect(formatShortWorkspacePath(null)).toBeNull();
++  });
++});
++
++describe("deriveComposerContextIndicator", () => {
++  const baseSnapshot = (overrides: Partial<ContextWindowSnapshot>): ContextWindowSnapshot => ({
++    usedTokens: 46_000,
++    maxTokens: 200_000,
++    remainingTokens: 154_000,
++    usedPercentage: 23,
++    remainingPercentage: 77,
++    lastUsedTokens: null,
++    compactsAutomatically: null,
++    totalProcessedTokens: null,
++    inputTokens: null,
++    cachedInputTokens: null,
++    outputTokens: null,
++    reasoningOutputTokens: null,
++    lastInputTokens: null,
++    lastCachedInputTokens: null,
++    lastOutputTokens: null,
++    lastReasoningOutputTokens: null,
++    toolUses: null,
++    durationMs: null,
++    cost: null,
++    autoCompactThreshold: null,
++    updatedAt: "2026-11-27T00:00:00.000Z",
++    ...overrides,
++  });
++
++  it("returns ok/warning/error tones by percentage", () => {
++    expect(deriveComposerContextIndicator(baseSnapshot({ usedPercentage: 23 }))).toEqual({
++      usedTokens: 46_000,
++      maxTokens: 200_000,
++      percent: 23,
++      tone: "ok",
++    });
++    expect(deriveComposerContextIndicator(baseSnapshot({ usedPercentage: 65 }))?.tone).toBe(
++      "warning",
++    );
++    expect(deriveComposerContextIndicator(baseSnapshot({ usedPercentage: 84 }))?.tone).toBe(
++      "error",
++    );
++  });
++
++  it("falls back to ratio when usedPercentage is null and clamps bounds", () => {
++    expect(
++      deriveComposerContextIndicator(
++        baseSnapshot({ usedTokens: 50_000, maxTokens: 200_000, usedPercentage: null }),
++      )?.percent,
++    ).toBe(25);
++    expect(deriveComposerContextIndicator(baseSnapshot({ usedPercentage: 140 }))?.percent).toBe(
++      100,
++    );
++  });
++
++  it("returns null when maxTokens is missing or zero", () => {
++    expect(deriveComposerContextIndicator(null)).toBeNull();
++    expect(deriveComposerContextIndicator(baseSnapshot({ maxTokens: null }))).toBeNull();
++    expect(deriveComposerContextIndicator(baseSnapshot({ maxTokens: 0 }))).toBeNull();
++  });
++});
+diff --git a/apps/web/src/components/chat/ComposerStatusStrip.logic.ts b/apps/web/src/components/chat/ComposerStatusStrip.logic.ts
+new file mode 100644
+index 0000000000..98bd3ec536
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerStatusStrip.logic.ts
+@@ -0,0 +1,58 @@
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
++
++export type ComposerContextTone = "ok" | "warning" | "error";
++
++export interface ComposerContextIndicator {
++  readonly usedTokens: number;
++  readonly maxTokens: number;
++  readonly percent: number;
++  readonly tone: ComposerContextTone;
++}
++
++const UNIX_HOME_PATTERN = /^\/(?:home|Users)\/[^/]+(?=\/|$)/;
++const WINDOWS_HOME_PATTERN = /^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/;
++
++/**
++ * Shorten an absolute workspace path by replacing a standard home directory prefix
++ * (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`) with `~`.
++ */
++export function formatShortWorkspacePath(workspacePath: string | null | undefined): string | null {
++  if (!workspacePath) return null;
++  const trimmed = workspacePath.trim();
++  if (!trimmed) return null;
++  const withoutTrailingSlash =
++    trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, "") : trimmed;
++  if (UNIX_HOME_PATTERN.test(withoutTrailingSlash)) {
++    const rest = withoutTrailingSlash.replace(UNIX_HOME_PATTERN, "");
++    return rest ? `~${rest}` : "~";
++  }
++  if (WINDOWS_HOME_PATTERN.test(withoutTrailingSlash)) {
++    const rest = withoutTrailingSlash.replace(WINDOWS_HOME_PATTERN, "").replaceAll("\\", "/");
++    return rest ? `~${rest}` : "~";
++  }
++  return withoutTrailingSlash;
++}
++
++export function deriveComposerContextIndicator(
++  snapshot: ContextWindowSnapshot | null | undefined,
++): ComposerContextIndicator | null {
++  if (!snapshot) return null;
++  const maxTokens = snapshot.maxTokens;
++  if (maxTokens == null || !Number.isFinite(maxTokens) || maxTokens <= 0) {
++    return null;
++  }
++  const usedTokens = Math.max(0, snapshot.usedTokens);
++  const rawPercent =
++    snapshot.usedPercentage != null && Number.isFinite(snapshot.usedPercentage)
++      ? snapshot.usedPercentage
++      : (usedTokens / maxTokens) * 100;
++  const percent = Math.max(0, Math.min(100, Math.round(rawPercent)));
++  const tone: ComposerContextTone =
++    percent >= 80 ? "error" : percent >= 60 ? "warning" : "ok";
++  return {
++    usedTokens,
++    maxTokens,
++    percent,
++    tone,
++  };
++}
+diff --git a/apps/web/src/components/chat/ComposerStatusStrip.tsx b/apps/web/src/components/chat/ComposerStatusStrip.tsx
+new file mode 100644
+index 0000000000..28713171f3
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerStatusStrip.tsx
+@@ -0,0 +1,218 @@
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
++import { useGT } from "gt-react";
++import { FolderIcon } from "lucide-react";
++import { memo, type ReactNode } from "react";
++
++import { formatContextWindowTokens } from "../../lib/contextWindow";
++import { cn } from "../../lib/utils";
++import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
++import {
++  deriveComposerContextIndicator,
++  formatShortWorkspacePath,
++  type ComposerContextTone,
++} from "./ComposerStatusStrip.logic";
++
++const CONTEXT_DOT_CLASS: Record<ComposerContextTone, string> = {
++  ok: "bg-emerald-500",
++  warning: "bg-amber-500",
++  error: "bg-destructive",
++};
++
++const CONTEXT_RING_STROKE_CLASS: Record<ComposerContextTone, string> = {
++  ok: "stroke-info",
++  warning: "stroke-amber-500",
++  error: "stroke-destructive",
++};
++
++function ContextRing({
++  percent,
++  tone,
++}: {
++  readonly percent: number;
++  readonly tone: ComposerContextTone;
++}) {
++  const radius = 5.5;
++  const circumference = 2 * Math.PI * radius;
++  const clamped = Math.max(0, Math.min(100, percent));
++  const dashOffset = circumference * (1 - clamped / 100);
++  return (
++    <svg
++      width="14"
++      height="14"
++      viewBox="0 0 14 14"
++      className="shrink-0 -rotate-90"
++      aria-hidden="true"
++    >
++      <circle
++        cx="7"
++        cy="7"
++        r={radius}
++        fill="none"
++        strokeWidth="1.75"
++        className="stroke-border"
++      />
++      {clamped > 0 ? (
++        <circle
++          cx="7"
++          cy="7"
++          r={radius}
++          fill="none"
++          strokeWidth="1.75"
++          strokeLinecap="round"
++          strokeDasharray={circumference}
++          strokeDashoffset={dashOffset}
++          className={CONTEXT_RING_STROKE_CLASS[tone]}
++        />
++      ) : null}
++    </svg>
++  );
++}
++
++export const ComposerStatusStrip = memo(function ComposerStatusStrip({
++  branch,
++  hideBranch,
++  workspaceCwd,
++  contextWindow,
++  onToggleContextDetails,
++  controls,
++  attachControls,
++  hideControls,
++}: {
++  readonly branch: string | null;
++  readonly hideBranch?: boolean;
++  readonly workspaceCwd: string | null;
++  readonly contextWindow: ContextWindowSnapshot | null;
++  readonly onToggleContextDetails?: (() => void) | undefined;
++  readonly controls: ReactNode;
++  readonly attachControls?: ((node: HTMLDivElement | null) => void) | undefined;
++  readonly hideControls?: boolean;
++}) {
++  const gt = useGT();
++  const shortPath = formatShortWorkspacePath(workspaceCwd);
++  const contextIndicator = deriveComposerContextIndicator(contextWindow);
++  const showBranch = !hideBranch && Boolean(branch?.trim());
++  const canToggleContext = onToggleContextDetails !== undefined;
++
++  const contextTooltip = contextIndicator
++    ? gt("{used} / {max} tokens ({percent}%) · Click for context breakdown", {
++        used: formatContextWindowTokens(contextIndicator.usedTokens),
++        max: formatContextWindowTokens(contextIndicator.maxTokens),
++        percent: String(contextIndicator.percent),
++      })
++    : null;
++
++  return (
++    <div
++      data-chat-composer-status-strip="true"
++      className="surface-glass mt-1.5 flex min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1 px-2 text-xs text-muted-foreground"
++    >
++      {showBranch || shortPath || contextIndicator ? (
++        <div className="flex min-w-0 items-center gap-1.5">
++          {showBranch ? (
++            <span
++              data-composer-status-branch="true"
++              className="max-w-36 truncate text-muted-foreground/85"
++            >
++              {branch}
++            </span>
++          ) : null}
++          {shortPath ? (
++            <Tooltip>
++              <TooltipTrigger
++                render={
++                  <span
++                    data-composer-status-cwd="true"
++                    className="inline-flex min-w-0 max-w-52 items-center gap-1 text-muted-foreground"
++                  />
++                }
++              >
++                <FolderIcon
++                  className="size-3.5 shrink-0 text-muted-foreground/75"
++                  aria-hidden="true"
++                />
++                <span className="truncate">{shortPath}</span>
++              </TooltipTrigger>
++              {workspaceCwd ? <TooltipPopup side="top">{workspaceCwd}</TooltipPopup> : null}
++            </Tooltip>
++          ) : null}
++          {contextIndicator ? (
++            <>
++              {showBranch || shortPath ? (
++                <span aria-hidden="true" className="text-muted-foreground/50">
++                  ·
++                </span>
++              ) : null}
++              <Tooltip>
++                <TooltipTrigger
++                  render={
++                    <button
++                      type="button"
++                      data-composer-status-context="true"
++                      onClick={onToggleContextDetails}
++                      disabled={!canToggleContext}
++                      className={cn(
++                        "inline-flex shrink-0 items-center gap-1.5 rounded-sm px-0.5 text-muted-foreground tabular-nums transition-colors",
++                        canToggleContext &&
++                          "cursor-pointer hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
++                      )}
++                    />
++                  }
++                >
++                  <span
++                    aria-hidden="true"
++                    className={cn(
++                      "size-2 shrink-0 rounded-full",
++                      CONTEXT_DOT_CLASS[contextIndicator.tone],
++                    )}
++                  />
++                  <span>
++                    {gt("context {percent}%", { percent: String(contextIndicator.percent) })}
++                  </span>
++                </TooltipTrigger>
++                {contextTooltip ? <TooltipPopup side="top">{contextTooltip}</TooltipPopup> : null}
++              </Tooltip>
++            </>
++          ) : null}
++        </div>
++      ) : null}
++
++      <div
++        ref={attachControls}
++        data-chat-composer-controls="footer"
++        data-chat-composer-footer-controls="true"
++        className={cn(
++          "relative flex min-w-0 items-center justify-end gap-1 [&_button]:text-xs!",
++          hideControls && "hidden",
++        )}
++      >
++        {controls}
++      </div>
++
++      {contextIndicator ? (
++        <Tooltip>
++          <TooltipTrigger
++            render={
++              <button
++                type="button"
++                data-composer-status-ring="true"
++                aria-label={gt("Context usage: {percent}%", {
++                  percent: String(contextIndicator.percent),
++                })}
++                onClick={onToggleContextDetails}
++                disabled={!canToggleContext}
++                className={cn(
++                  "inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-opacity",
++                  canToggleContext &&
++                    "cursor-pointer hover:opacity-80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
++                )}
++              />
++            }
++          >
++            <ContextRing percent={contextIndicator.percent} tone={contextIndicator.tone} />
++          </TooltipTrigger>
++          {contextTooltip ? <TooltipPopup side="top">{contextTooltip}</TooltipPopup> : null}
++        </Tooltip>
++      ) : null}
++    </div>
++  );
++});
+diff --git a/apps/web/src/components/chat/ComposerSurface.tsx b/apps/web/src/components/chat/ComposerSurface.tsx
+index e9064f708a..2ee5fa2c83 100644
+--- a/apps/web/src/components/chat/ComposerSurface.tsx
++++ b/apps/web/src/components/chat/ComposerSurface.tsx
+@@ -21,6 +21,7 @@ function Shell({
+         "before:pointer-events-none before:absolute before:inset-0 before:z-0 before:rounded-2xl before:bg-(--chat-composer-glass-surface)/(--glass-opacity) before:backdrop-blur-(--glass-blur) before:backdrop-saturate-(--glass-saturation)",
+         "not-supports-[((backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px)))]:before:bg-(--chat-composer-glass-surface)",
+         "has-data-[composer-banner-surface=attached]:before:hidden",
++        "has-data-[composer-pill=true]:before:hidden",
+         // With a context row below, the card paints its own glass (see Host) so the row stays bare.
+         "data-context-row:before:hidden",
+         className,
+@@ -42,6 +43,7 @@ function Host({ className, ...props }: ComponentProps<"div">) {
+         "group-data-context-row/composer-surface:before:pointer-events-none group-data-context-row/composer-surface:before:absolute group-data-context-row/composer-surface:before:inset-0 group-data-context-row/composer-surface:before:-z-1 group-data-context-row/composer-surface:before:rounded-2xl group-data-context-row/composer-surface:before:bg-(--chat-composer-glass-surface)/(--glass-opacity) group-data-context-row/composer-surface:before:backdrop-blur-(--glass-blur) group-data-context-row/composer-surface:before:backdrop-saturate-(--glass-saturation)",
+         outlineClasses,
+         "group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-none group-has-data-[composer-banner-surface=attached]/composer-surface:before:hidden group-has-data-[composer-banner-surface=attached]/composer-surface:after:hidden",
++        "group-has-data-[composer-pill=true]/composer-surface:shadow-none group-has-data-[composer-pill=true]/composer-surface:before:hidden group-has-data-[composer-pill=true]/composer-surface:after:hidden",
+         className,
+       )}
+       {...props}
+@@ -60,6 +62,8 @@ function Main({ className, ...props }: ComponentProps<"div">) {
+         "group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-surface)/(--glass-opacity) group-has-data-[composer-banner-surface=attached]/composer-surface:backdrop-blur-(--glass-blur) group-has-data-[composer-banner-surface=attached]/composer-surface:backdrop-saturate-(--glass-saturation)",
+         "group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-composer dark:group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-none",
+         "not-supports-[((backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px)))]:group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-surface)",
++        "data-[composer-pill=true]:rounded-3xl data-[composer-pill=true]:after:block data-[composer-pill=true]:bg-(--chat-composer-glass-surface)/(--glass-opacity) data-[composer-pill=true]:backdrop-blur-(--glass-blur) data-[composer-pill=true]:backdrop-saturate-(--glass-saturation) data-[composer-pill=true]:shadow-composer dark:data-[composer-pill=true]:shadow-none",
++        "not-supports-[((backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px)))]:data-[composer-pill=true]:bg-(--chat-composer-glass-surface)",
+         "group-has-data-[composer-banner-surface=attached]/composer-surface:**:data-[chat-composer-mobile-collapsed=true]:min-h-[calc(1rem+1px)]",
+         className,
+       )}
+diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+index 1bb96d39c9..9482f75f23 100644
+--- a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+@@ -541,6 +541,34 @@ export function AppearanceSettingsPanel() {
+               />
+             }
+           />
++          <SettingsRow
++            {...searchableSetting("compact-composer")}
++            description={gt(
++              "Start the composer as a compact single-line pill that expands as you type, with directory, context, model, and permissions underneath.",
++            )}
++            resetAction={
++              settings.compactComposerEnabled !==
++              DEFAULT_UNIFIED_SETTINGS.compactComposerEnabled ? (
++                <SettingResetButton
++                  ariaLabel={gt("Reset compact pill composer to default")}
++                  onClick={() =>
++                    updateSettings({
++                      compactComposerEnabled: DEFAULT_UNIFIED_SETTINGS.compactComposerEnabled,
++                    })
++                  }
++                />
++              ) : null
++            }
++            control={
++              <Switch
++                checked={settings.compactComposerEnabled}
++                onCheckedChange={(checked) =>
++                  updateSettings({ compactComposerEnabled: Boolean(checked) })
++                }
++                aria-label={gt("Compact pill composer")}
++              />
++            }
++          />
+         </AdvancedSettings>
+       </SettingsSection>
+ 
+diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
+index 1e69c9df38..ccff21e585 100644
+--- a/apps/web/src/components/settings/SettingsPanels.tsx
++++ b/apps/web/src/components/settings/SettingsPanels.tsx
+@@ -574,6 +574,9 @@ export function useSettingsRestore(onRestored?: () => void) {
+     DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip
+       ? [gt("Composer context")]
+       : []),
++    ...(settings.compactComposerEnabled !== DEFAULT_UNIFIED_SETTINGS.compactComposerEnabled
++      ? [gt("Compact pill composer")]
++      : []),
+     ...getChangedTypographySettingLabels(settings, messages),
+     ...(settings.diffFilesCollapsed !== DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed
+       ? [gt("Default diff file state")]
+@@ -724,6 +727,7 @@ export function useSettingsRestore(onRestored?: () => void) {
+       inAppNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled,
+       wordWrap: DEFAULT_UNIFIED_SETTINGS.wordWrap,
+       persistComposerContextStrip: DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip,
++      compactComposerEnabled: DEFAULT_UNIFIED_SETTINGS.compactComposerEnabled,
+       diffFilesCollapsed: DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed,
+       diffIgnoreWhitespace: DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace,
+       diffLayout: DEFAULT_UNIFIED_SETTINGS.diffLayout,
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index c33a08464b..f2c64763a8 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -468,6 +468,12 @@ export const SETTINGS_SEARCH_ITEMS = [
+     title: msg("Composer context"),
+     to: "/settings/appearance",
+   },
++  {
++    id: "compact-composer",
++    title: msg("Compact pill composer"),
++    to: "/settings/appearance",
++    searchTerms: [msg("single line pill composer status bar directory model permissions")],
++  },
+   {
+     id: "project-grouping",
+     title: msg("Project grouping"),
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 9d25e3a01b..eba50e0a50 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -556,6 +556,7 @@ export const ClientSettingsSchema = Schema.Struct({
+   persistComposerContextStrip: Schema.Boolean.pipe(
+     Schema.withDecodingDefault(Effect.succeed(false)),
+   ),
++  compactComposerEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+ 
+   favorites: ModelFavorites.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+   providerModelPreferences: ProviderModelPreferences.pipe(
+@@ -2201,6 +2202,7 @@ export const ClientSettingsPatch = Schema.Struct({
+   fontFamilyTerminal: Schema.optionalKey(FontFamilyPreference),
+   fontSmoothing: Schema.optionalKey(Schema.Boolean),
+   persistComposerContextStrip: Schema.optionalKey(Schema.Boolean),
++  compactComposerEnabled: Schema.optionalKey(Schema.Boolean),
+   favorites: Schema.optionalKey(ModelFavorites),
+   providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
+   pullRequestMergeMethodOverrides: Schema.optionalKey(
+-- 
+2.43.0
+

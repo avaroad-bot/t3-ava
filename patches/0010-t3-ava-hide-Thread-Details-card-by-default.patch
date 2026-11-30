@@ -1,0 +1,176 @@
+From 3a4c93f8ead6578508aa6d83d9f71f904f6438fa Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:14 +0000
+Subject: [PATCH 10/33] t3-ava: hide Thread Details card by default
+
+---
+ apps/web/src/components/ChatView.browser.test.tsx   |  6 +++++-
+ .../chat/ThreadDetailsCard.browser.test.tsx         | 13 +++++++++++++
+ .../chat/ThreadDetailsPanel.browser.test.tsx        |  1 +
+ apps/web/src/rightPanelStore.test.ts                | 10 +++++++---
+ apps/web/src/rightPanelStore.ts                     | 10 +++++-----
+ 5 files changed, 31 insertions(+), 9 deletions(-)
+
+diff --git a/apps/web/src/components/ChatView.browser.test.tsx b/apps/web/src/components/ChatView.browser.test.tsx
+index 3539525f2b..138992e364 100644
+--- a/apps/web/src/components/ChatView.browser.test.tsx
++++ b/apps/web/src/components/ChatView.browser.test.tsx
+@@ -282,7 +282,11 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async
+   await userEvent.click(issueRow);
+   expect(router.history.location.pathname).toBe(`/${ENVIRONMENT_ID}/${linked.id}`);
+   await expect.element(page.getByRole("heading", { name: liveTitle })).toBeVisible();
+-  await act(() => useRightPanelStore.getState().close(scopeThreadRef(ENVIRONMENT_ID, linked.id)));
++  await act(() => {
++    const linkedRef = scopeThreadRef(ENVIRONMENT_ID, linked.id);
++    useRightPanelStore.getState().close(linkedRef);
++    useRightPanelStore.getState().setThreadPanelOpen(linkedRef, "inline", true);
++  });
+   await expect
+     .element(
+       page.getByRole("region", { name: "Thread details" }).getByRole("link", {
+diff --git a/apps/web/src/components/chat/ThreadDetailsCard.browser.test.tsx b/apps/web/src/components/chat/ThreadDetailsCard.browser.test.tsx
+index 7d5fa03cf1..6203deb9c8 100644
+--- a/apps/web/src/components/chat/ThreadDetailsCard.browser.test.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsCard.browser.test.tsx
+@@ -179,8 +179,17 @@ it("reopens after a normal close", async () => {
+   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
+ });
+ 
++it("stays hidden by default in inline mode until explicitly opened", async () => {
++  using fixture = setup();
++  await using _screen = await render(<Card threadRef={threadB} inline fixture={fixture} />);
++  await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
++  await act(() => useRightPanelStore.getState().setThreadPanelOpen(threadB, "inline", true));
++  await expect.element(page.getByText("Details for thread-b")).toBeVisible();
++});
++
+ it("returns to full density when hidden items make the content fit", async () => {
+   using fixture = setup();
++  useRightPanelStore.getState().setThreadPanelOpen(threadB, "inline", true);
+   await using screen = await render(<Card threadRef={threadB} inline fixture={fixture} rows={6} />);
+   const card = page.getByRole("region", { name: "Thread details" });
+   await expect.element(card).toHaveAttribute("data-density", "compact");
+@@ -191,6 +200,7 @@ it("returns to full density when hidden items make the content fit", async () =>
+ 
+ it("keeps full density when many automations make the content tall", async () => {
+   using fixture = setup();
++  useRightPanelStore.getState().setThreadPanelOpen(threadB, "inline", true);
+   await using _screen = await render(
+     <Card threadRef={threadB} inline fixture={fixture} rows={2} automationRows={6} />,
+   );
+@@ -202,6 +212,7 @@ it("keeps full density when many automations make the content tall", async () =>
+ 
+ it("stays full while expanded server rows overflow", async () => {
+   using fixture = setup();
++  useRightPanelStore.getState().setThreadPanelOpen(threadB, "inline", true);
+   await using _screen = await render(
+     <Card threadRef={threadB} inline fixture={fixture} rows={2} serverOverflowRows={4} />,
+   );
+@@ -212,6 +223,7 @@ it("stays full while expanded server rows overflow", async () => {
+ 
+ it("stays full while expanded issue rows overflow", async () => {
+   using fixture = setup();
++  useRightPanelStore.getState().setThreadPanelOpen(threadB, "inline", true);
+   await using _screen = await render(
+     <Card threadRef={threadB} inline fixture={fixture} rows={2} issueListRows={6} />,
+   );
+@@ -222,6 +234,7 @@ it("stays full while expanded issue rows overflow", async () => {
+ 
+ it("keeps the repository list reachable after Show more expands it", async () => {
+   using fixture = setup();
++  useRightPanelStore.getState().setThreadPanelOpen(threadB, "inline", true);
+   for (let index = 1; index <= 30; index++) {
+     useThreadRepositoryPinsStore
+       .getState()
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
+index 2ca6982d24..cd5cdabf72 100644
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
+@@ -157,6 +157,7 @@ function setup(input: {
+   state.folder = input.folder;
+   state.pullRequests = input.pullRequests ?? [];
+   useRightPanelStore.setState({ threadPanelVisibilityByThreadKey: {} });
++  useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", true);
+   const anchor = document.createElement("div");
+   document.body.append(anchor);
+   return {
+diff --git a/apps/web/src/rightPanelStore.test.ts b/apps/web/src/rightPanelStore.test.ts
+index 32dd581430..6bc23147e0 100644
+--- a/apps/web/src/rightPanelStore.test.ts
++++ b/apps/web/src/rightPanelStore.test.ts
+@@ -805,7 +805,11 @@ describe("rightPanelStore", () => {
+     });
+   });
+ 
+-  it("persists inline preference without restoring an open popover", () => {
++  it("defaults the inline thread details panel to closed and persists explicit open overrides without restoring popovers", () => {
++    expect(selectThreadPanelVisibility({}, refA)).toEqual({
++      inlineOpen: false,
++      popoverOpen: false,
++    });
+     expect(
+       migratePersistedRightPanelState({
+         threadPanelVisibilityByThreadKey: {
+@@ -816,7 +820,7 @@ describe("rightPanelStore", () => {
+     ).toEqual({
+       byThreadKey: {},
+       threadPanelVisibilityByThreadKey: {
+-        "env-1:thread-A": { inlineOpen: false, popoverOpen: false },
++        "env-1:thread-B": { inlineOpen: true, popoverOpen: false },
+       },
+     });
+   });
+@@ -830,7 +834,7 @@ describe("rightPanelStore", () => {
+         useRightPanelStore.getState().threadPanelVisibilityByThreadKey,
+         refA,
+       ),
+-    ).toEqual({ inlineOpen: true, popoverOpen: false });
++    ).toEqual({ inlineOpen: false, popoverOpen: false });
+   });
+ 
+   it("keeps an open popover visible by promoting it to inline when the real panel closes", () => {
+diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
+index 19d08158e2..731a6a4232 100644
+--- a/apps/web/src/rightPanelStore.ts
++++ b/apps/web/src/rightPanelStore.ts
+@@ -280,7 +280,7 @@ const EMPTY_THREAD_STATE: ThreadRightPanelState = {
+ };
+ 
+ const DEFAULT_THREAD_PANEL_VISIBILITY: ThreadPanelVisibility = {
+-  inlineOpen: true,
++  inlineOpen: false,
+   popoverOpen: false,
+ };
+ 
+@@ -455,7 +455,7 @@ const updateThreadPanelVisibilityMap = (
+ ): Record<string, ThreadPanelVisibility> => {
+   const current = byThreadKey[threadKey] ?? DEFAULT_THREAD_PANEL_VISIBILITY;
+   const next = updater(current);
+-  if (next.inlineOpen && !next.popoverOpen) {
++  if (!next.inlineOpen && !next.popoverOpen) {
+     if (!(threadKey in byThreadKey)) return byThreadKey;
+     const { [threadKey]: _removed, ...rest } = byThreadKey;
+     return rest;
+@@ -764,8 +764,8 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
+             persistedState.threadPanelVisibilityByThreadKey as Record<string, unknown>,
+           ).flatMap(([threadKey, value]) => {
+             if (!value || typeof value !== "object" || !("inlineOpen" in value)) return [];
+-            return value.inlineOpen === false
+-              ? [[threadKey, { inlineOpen: false, popoverOpen: false }]]
++            return value.inlineOpen === true
++              ? [[threadKey, { inlineOpen: true, popoverOpen: false }]]
+               : [];
+           }),
+         )
+@@ -1400,7 +1400,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
+         threadPanelVisibilityByThreadKey: Object.fromEntries(
+           Object.entries(state.threadPanelVisibilityByThreadKey).flatMap(
+             ([threadKey, visibility]) =>
+-              visibility.inlineOpen ? [] : [[threadKey, { inlineOpen: false, popoverOpen: false }]],
++              visibility.inlineOpen ? [[threadKey, { inlineOpen: true, popoverOpen: false }]] : [],
+           ),
+         ),
+       }),
+-- 
+2.43.0
+

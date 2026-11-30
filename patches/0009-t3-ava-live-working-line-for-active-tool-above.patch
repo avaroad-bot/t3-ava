@@ -1,0 +1,626 @@
+From a419ccc6d59a506d90df238ab8a8c00a21bc6a8f Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:14 +0000
+Subject: [PATCH 09/33] t3-ava: live working line for active tool above
+
+---
+ apps/web/src/components/ChatView.tsx          |  23 +-
+ .../chat/LiveWorkingLine.browser.test.tsx     |  48 +++++
+ .../chat/LiveWorkingLine.logic.test.ts        | 153 +++++++++++++
+ .../components/chat/LiveWorkingLine.logic.ts  | 201 ++++++++++++++++++
+ .../src/components/chat/LiveWorkingLine.tsx   | 139 ++++++++++++
+ 5 files changed, 558 insertions(+), 6 deletions(-)
+ create mode 100644 apps/web/src/components/chat/LiveWorkingLine.browser.test.tsx
+ create mode 100644 apps/web/src/components/chat/LiveWorkingLine.logic.test.ts
+ create mode 100644 apps/web/src/components/chat/LiveWorkingLine.logic.ts
+ create mode 100644 apps/web/src/components/chat/LiveWorkingLine.tsx
+
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 127f829906..d2727cd8ae 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -217,6 +217,7 @@ import { GuestPendingMessages } from "./chat/GuestShareControls";
+ import { useDeviceState } from "~/state/device";
+ import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
+ import { ComposerContextPermissions } from "./ComposerContextPermissions";
++import { LiveWorkingLine } from "./chat/LiveWorkingLine";
+ import { PinnedTaskList } from "./chat/PinnedTaskList";
+ import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
+ import { isEditableFocused } from "../lib/editableFocus";
+@@ -3924,12 +3925,22 @@ export default function ChatView(props: ChatViewProps) {
+                                 }
+                                 pinnedShelf={
+                                   isDraftHeroState ? null : (
+-                                    <PinnedTaskList
+-                                      key={`pinned-tasks:${routeThreadKey}`}
+-                                      turnItems={serverProjection?.turnItems ?? EMPTY_TURN_ITEMS}
+-                                      isWorking={isWorking}
+-                                      activeRunId={activeRunningTurnId}
+-                                    />
++                                    <>
++                                      <PinnedTaskList
++                                        key={`pinned-tasks:${routeThreadKey}`}
++                                        turnItems={serverProjection?.turnItems ?? EMPTY_TURN_ITEMS}
++                                        isWorking={isWorking}
++                                        activeRunId={activeRunningTurnId}
++                                      />
++                                      <LiveWorkingLine
++                                        key={`live-working:${routeThreadKey}`}
++                                        turnItems={serverProjection?.turnItems ?? EMPTY_TURN_ITEMS}
++                                        isWorking={isWorking}
++                                        activeRunId={activeRunningTurnId}
++                                        showScrollToBottom={showScrollToBottom}
++                                        onJumpToBottom={() => scrollToEnd(true)}
++                                      />
++                                    </>
+                                   )
+                                 }
+                                 resumeCompactionTokens={resumeCompactionTokens}
+diff --git a/apps/web/src/components/chat/LiveWorkingLine.browser.test.tsx b/apps/web/src/components/chat/LiveWorkingLine.browser.test.tsx
+new file mode 100644
+index 0000000000..1e35083376
+--- /dev/null
++++ b/apps/web/src/components/chat/LiveWorkingLine.browser.test.tsx
+@@ -0,0 +1,48 @@
++import "~/index.css";
++import { RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { expect, it, vi } from "vite-plus/test";
++
++import { render } from "../../../test/render";
++import { ComposerBanner } from "./ComposerBanner";
++import { LiveWorkingLine } from "./LiveWorkingLine";
++
++it("renders the active foreground command above the composer and jumps to bottom on click", async () => {
++  const onJumpToBottom = vi.fn();
++  const cmdItem = {
++    id: TurnItemId.make("cmd-1"),
++    threadId: ThreadId.make("thread-1"),
++    runId: RunId.make("run-1"),
++    nodeId: null,
++    providerThreadId: null,
++    providerTurnId: null,
++    nativeItemRef: null,
++    parentItemId: null,
++    ordinal: 1,
++    status: "running" as const,
++    title: null,
++    startedAt: DateTime.makeUnsafe("2026-11-27T11:59:55Z"),
++    completedAt: null,
++    updatedAt: DateTime.makeUnsafe("2026-11-27T12:00:00Z"),
++    type: "command_execution" as const,
++    input: "pnpm test",
++  };
++
++  await using screen = await render(
++    <ComposerBanner.Column>
++      <LiveWorkingLine
++        turnItems={[cmdItem]}
++        isWorking
++        activeRunId={RunId.make("run-1")}
++        showScrollToBottom
++        onJumpToBottom={onJumpToBottom}
++      />
++    </ComposerBanner.Column>,
++  );
++
++  await expect.element(screen.getByText("Running")).toBeVisible();
++  await expect.element(screen.getByText("pnpm test")).toBeVisible();
++
++  await screen.getByRole("button", { name: "Jump to latest output" }).click();
++  expect(onJumpToBottom).toHaveBeenCalledTimes(1);
++});
+diff --git a/apps/web/src/components/chat/LiveWorkingLine.logic.test.ts b/apps/web/src/components/chat/LiveWorkingLine.logic.test.ts
+new file mode 100644
+index 0000000000..a3a1991777
+--- /dev/null
++++ b/apps/web/src/components/chat/LiveWorkingLine.logic.test.ts
+@@ -0,0 +1,153 @@
++import type { RunId, TurnItemId } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
++import * as DateTime from "effect/DateTime";
++import { describe, expect, it } from "vite-plus/test";
++
++import { deriveLiveWorkingTool } from "./LiveWorkingLine.logic";
++
++type TurnItem = ThreadStructure["turnItems"][number];
++
++const passthroughResolve = ((template: string) => template) as unknown as Parameters<
++  typeof deriveLiveWorkingTool
++>[1];
++
++function makeItem(fields: Record<string, unknown>): TurnItem {
++  return {
++    id: "item-1" as TurnItemId,
++    runId: "run-1" as RunId,
++    status: "running",
++    startedAt: DateTime.makeUnsafe("2026-11-27T12:00:00.000Z"),
++    ...fields,
++  } as unknown as TurnItem;
++}
++
++describe("deriveLiveWorkingTool", () => {
++  it("returns null when the thread is idle", () => {
++    const cmd = makeItem({ type: "command_execution", input: "pnpm test" });
++    expect(
++      deriveLiveWorkingTool(
++        {
++          turnItems: [cmd],
++          isWorking: false,
++          activeRunId: "run-1" as RunId,
++          showScrollToBottom: true,
++        },
++        passthroughResolve,
++      ),
++    ).toBeNull();
++  });
++
++  it("extracts the latest running foreground command with monospace detail and startedAtMs", () => {
++    const doneCmd = makeItem({
++      id: "item-1",
++      type: "command_execution",
++      status: "completed",
++      input: "git status",
++    });
++    const activeCmd = makeItem({
++      id: "item-2",
++      type: "command_execution",
++      status: "running",
++      input: "pnpm vitest run",
++    });
++
++    const result = deriveLiveWorkingTool(
++      {
++        turnItems: [doneCmd, activeCmd],
++        isWorking: true,
++        activeRunId: "run-1" as RunId,
++        showScrollToBottom: false,
++      },
++      passthroughResolve,
++    );
++
++    expect(result).toEqual({
++      itemId: "item-2",
++      kind: "command",
++      verb: "Running",
++      detail: "pnpm vitest run",
++      monospaceDetail: true,
++      startedAtMs: Date.parse("2026-11-27T12:00:00.000Z"),
++    });
++  });
++
++  it("ignores running items from a previous run", () => {
++    const staleCmd = makeItem({
++      id: "item-old",
++      runId: "run-old",
++      type: "command_execution",
++      status: "running",
++      input: "sleep 999",
++    });
++
++    expect(
++      deriveLiveWorkingTool(
++        {
++          turnItems: [staleCmd],
++          isWorking: true,
++          activeRunId: "run-current" as RunId,
++          showScrollToBottom: false,
++        },
++        passthroughResolve,
++      ),
++    ).toBeNull();
++  });
++
++  it("extracts file paths from dynamic_tool input", () => {
++    const readTool = makeItem({
++      id: "item-read",
++      type: "dynamic_tool",
++      toolName: "read_file",
++      title: "Reading file",
++      input: { path: "apps/web/src/components/ChatView.tsx" },
++    });
++
++    const result = deriveLiveWorkingTool(
++      {
++        turnItems: [readTool],
++        isWorking: true,
++        activeRunId: "run-1" as RunId,
++        showScrollToBottom: false,
++      },
++      passthroughResolve,
++    );
++
++    expect(result?.kind).toBe("tool");
++    expect(result?.verb).toBe("Reading file");
++    expect(result?.detail).toBe("apps/web/src/components/ChatView.tsx");
++    expect(result?.monospaceDetail).toBe(true);
++  });
++
++  it("shows Thinking/Responding fallback only when scrolled up away from the bottom", () => {
++    const reasoning = makeItem({
++      id: "item-think",
++      type: "reasoning",
++      title: "Planning patch layout",
++    });
++
++    expect(
++      deriveLiveWorkingTool(
++        {
++          turnItems: [reasoning],
++          isWorking: true,
++          activeRunId: "run-1" as RunId,
++          showScrollToBottom: false,
++        },
++        passthroughResolve,
++      ),
++    ).toBeNull();
++
++    const whenScrolledUp = deriveLiveWorkingTool(
++      {
++        turnItems: [reasoning],
++        isWorking: true,
++        activeRunId: "run-1" as RunId,
++        showScrollToBottom: true,
++      },
++      passthroughResolve,
++    );
++    expect(whenScrolledUp?.kind).toBe("thinking");
++    expect(whenScrolledUp?.verb).toBe("Thinking");
++    expect(whenScrolledUp?.detail).toBe("Planning patch layout");
++  });
++});
+diff --git a/apps/web/src/components/chat/LiveWorkingLine.logic.ts b/apps/web/src/components/chat/LiveWorkingLine.logic.ts
+new file mode 100644
+index 0000000000..f0bc66a1fa
+--- /dev/null
++++ b/apps/web/src/components/chat/LiveWorkingLine.logic.ts
+@@ -0,0 +1,201 @@
++import type { RunId, TurnItemId } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
++import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
++import * as DateTime from "effect/DateTime";
++import { msg } from "gt-react";
++
++import { m, type MessageResolver } from "~/i18n/messages";
++
++export type LiveWorkingToolKind =
++  | "command"
++  | "file"
++  | "search"
++  | "web"
++  | "subagent"
++  | "tool"
++  | "compaction"
++  | "thinking";
++
++export interface LiveWorkingToolState {
++  readonly itemId: TurnItemId;
++  readonly kind: LiveWorkingToolKind;
++  readonly verb: string;
++  readonly detail: string | null;
++  readonly monospaceDetail: boolean;
++  readonly startedAtMs: number | null;
++}
++
++function normalizeInlineText(value: string | null | undefined): string | null {
++  if (!value) return null;
++  const cleaned = value.replace(/\s+/gu, " ").trim();
++  return cleaned.length > 0 ? cleaned : null;
++}
++
++function extractDynamicToolDetail(input: unknown): {
++  readonly detail: string | null;
++  readonly monospace: boolean;
++} {
++  if (!input || typeof input !== "object" || Array.isArray(input)) {
++    return { detail: null, monospace: false };
++  }
++  const record = input as Record<string, unknown>;
++  for (const key of ["command", "cmd", "file_path", "filePath", "path", "target_file"]) {
++    const val = record[key];
++    if (typeof val === "string") {
++      const text = key === "command" || key === "cmd" ? commandDisplayText(val) : val;
++      const cleaned = normalizeInlineText(text);
++      if (cleaned) return { detail: cleaned, monospace: true };
++    }
++  }
++  for (const key of ["pattern", "query", "url", "Url"]) {
++    const val = record[key];
++    if (typeof val === "string") {
++      const cleaned = normalizeInlineText(val);
++      if (cleaned) return { detail: cleaned, monospace: key === "pattern" };
++    }
++  }
++  return { detail: null, monospace: false };
++}
++
++function itemStartedAtMs(item: ThreadStructure["turnItems"][number]): number | null {
++  if (!item.startedAt) return null;
++  return DateTime.toEpochMillis(item.startedAt);
++}
++
++/**
++ * Derive a single-line live status for the currently running foreground tool so the user can
++ * always see what the agent is doing right above the composer — even while scrolled up.
++ */
++export function deriveLiveWorkingTool(
++  input: {
++    readonly turnItems: ThreadStructure["turnItems"];
++    readonly isWorking: boolean;
++    readonly activeRunId: RunId | null;
++    readonly showScrollToBottom: boolean;
++  },
++  resolve: MessageResolver = m,
++): LiveWorkingToolState | null {
++  const { turnItems, isWorking, activeRunId, showScrollToBottom } = input;
++  if (!isWorking) return null;
++
++  let fallbackThinking: LiveWorkingToolState | null = null;
++
++  for (let index = turnItems.length - 1; index >= 0; index -= 1) {
++    const item = turnItems[index];
++    if (!item) continue;
++    if (item.status !== "running" && item.status !== "pending") continue;
++    if (activeRunId !== null && item.runId !== null && item.runId !== activeRunId) continue;
++
++    switch (item.type) {
++      case "command_execution": {
++        const command = normalizeInlineText(commandDisplayText(item.input));
++        return {
++          itemId: item.id,
++          kind: "command",
++          verb: resolve(msg("Running")),
++          detail: command ?? normalizeInlineText(item.title),
++          monospaceDetail: command !== null,
++          startedAtMs: itemStartedAtMs(item),
++        };
++      }
++      case "file_change": {
++        const fileName = normalizeInlineText(item.fileName);
++        return {
++          itemId: item.id,
++          kind: "file",
++          verb: resolve(msg("Editing")),
++          detail: fileName ?? normalizeInlineText(item.title),
++          monospaceDetail: fileName !== null,
++          startedAtMs: itemStartedAtMs(item),
++        };
++      }
++      case "file_search": {
++        const pattern = normalizeInlineText(item.pattern);
++        return {
++          itemId: item.id,
++          kind: "search",
++          verb: resolve(msg("Searching")),
++          detail: pattern ?? normalizeInlineText(item.title),
++          monospaceDetail: pattern !== null,
++          startedAtMs: itemStartedAtMs(item),
++        };
++      }
++      case "web_search": {
++        const query = normalizeInlineText(item.patterns?.join(", "));
++        return {
++          itemId: item.id,
++          kind: "web",
++          verb: resolve(msg("Searching web")),
++          detail: query ?? normalizeInlineText(item.title),
++          monospaceDetail: false,
++          startedAtMs: itemStartedAtMs(item),
++        };
++      }
++      case "dynamic_tool": {
++        const extracted = extractDynamicToolDetail(item.input);
++        const verb =
++          normalizeInlineText(item.title) ??
++          normalizeInlineText(item.toolName) ??
++          resolve(msg("Running tool"));
++        return {
++          itemId: item.id,
++          kind: "tool",
++          verb,
++          detail: extracted.detail,
++          monospaceDetail: extracted.monospace,
++          startedAtMs: itemStartedAtMs(item),
++        };
++      }
++      case "subagent": {
++        return {
++          itemId: item.id,
++          kind: "subagent",
++          verb: normalizeInlineText(item.title) ?? resolve(msg("Subagent")),
++          detail: normalizeInlineText(item.progress),
++          monospaceDetail: false,
++          startedAtMs: itemStartedAtMs(item),
++        };
++      }
++      case "compaction": {
++        return {
++          itemId: item.id,
++          kind: "compaction",
++          verb: resolve(msg("Compacting context")),
++          detail: null,
++          monospaceDetail: false,
++          startedAtMs: itemStartedAtMs(item),
++        };
++      }
++      case "reasoning": {
++        if (showScrollToBottom && fallbackThinking === null) {
++          fallbackThinking = {
++            itemId: item.id,
++            kind: "thinking",
++            verb: resolve(msg("Thinking")),
++            detail: normalizeInlineText(item.title),
++            monospaceDetail: false,
++            startedAtMs: itemStartedAtMs(item),
++          };
++        }
++        break;
++      }
++      case "assistant_message": {
++        if (showScrollToBottom && fallbackThinking === null) {
++          fallbackThinking = {
++            itemId: item.id,
++            kind: "thinking",
++            verb: resolve(msg("Responding")),
++            detail: null,
++            monospaceDetail: false,
++            startedAtMs: itemStartedAtMs(item),
++          };
++        }
++        break;
++      }
++      default:
++        break;
++    }
++  }
++
++  return fallbackThinking;
++}
+diff --git a/apps/web/src/components/chat/LiveWorkingLine.tsx b/apps/web/src/components/chat/LiveWorkingLine.tsx
+new file mode 100644
+index 0000000000..a8852f5a33
+--- /dev/null
++++ b/apps/web/src/components/chat/LiveWorkingLine.tsx
+@@ -0,0 +1,139 @@
++import type { RunId } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
++import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
++import { useGT, useMessages } from "gt-react";
++import {
++  ArrowDownIcon,
++  BotIcon,
++  FilePenLineIcon,
++  GlobeIcon,
++  Loader2Icon,
++  Minimize2Icon,
++  SearchIcon,
++  TerminalIcon,
++  WrenchIcon,
++} from "lucide-react";
++
++import { tickTextContent } from "~/lib/tickTextContent";
++import { cn } from "~/lib/utils";
++import { Button } from "../ui/button";
++import { ComposerBanner } from "./ComposerBanner";
++import { deriveLiveWorkingTool, type LiveWorkingToolKind } from "./LiveWorkingLine.logic";
++
++const FADE_IN =
++  "transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none";
++
++function WorkingToolIcon({ kind }: { readonly kind: LiveWorkingToolKind }) {
++  switch (kind) {
++    case "command":
++      return <TerminalIcon />;
++    case "file":
++      return <FilePenLineIcon />;
++    case "search":
++      return <SearchIcon />;
++    case "web":
++      return <GlobeIcon />;
++    case "subagent":
++      return <BotIcon />;
++    case "compaction":
++      return <Minimize2Icon />;
++    case "tool":
++      return <WrenchIcon />;
++    case "thinking":
++      return <Loader2Icon className="animate-spin" />;
++  }
++}
++
++/**
++ * Compact single-line live indicator pinned above the composer showing the currently active
++ * foreground tool call and elapsed duration, with a one-click jump back to the latest output.
++ */
++export function LiveWorkingLine(props: {
++  readonly turnItems: ThreadStructure["turnItems"];
++  readonly isWorking: boolean;
++  readonly activeRunId: RunId | null;
++  readonly showScrollToBottom: boolean;
++  readonly onJumpToBottom: () => void;
++}) {
++  const gt = useGT();
++  const resolve = useMessages();
++
++  const active = deriveLiveWorkingTool(
++    {
++      turnItems: props.turnItems,
++      isWorking: props.isWorking,
++      activeRunId: props.activeRunId,
++      showScrollToBottom: props.showScrollToBottom,
++    },
++    resolve,
++  );
++
++  if (active === null) return null;
++
++  const startedAtMs = active.startedAtMs;
++
++  return (
++    <ComposerBanner.Attachment
++      data-live-working-line="true"
++      data-working-kind={active.kind}
++      className={FADE_IN}
++    >
++      <ComposerBanner.Root variant="default">
++        <ComposerBanner.Row>
++          <ComposerBanner.Icon className="text-foreground/80">
++            <WorkingToolIcon kind={active.kind} />
++          </ComposerBanner.Icon>
++
++          <ComposerBanner.Content className="min-w-0">
++            <button
++              type="button"
++              onClick={props.onJumpToBottom}
++              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-start outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++            >
++              <span
++                aria-hidden
++                className="size-1.5 shrink-0 animate-pulse rounded-full bg-success motion-reduce:animate-none"
++              />
++              <span className="shrink-0 font-medium text-foreground/90">{active.verb}</span>
++              {active.detail ? (
++                <>
++                  <ComposerBanner.Separator />
++                  <span
++                    className={cn(
++                      "min-w-0 truncate text-muted-foreground",
++                      active.monospaceDetail && "font-mono text-2xs",
++                    )}
++                  >
++                    {active.detail}
++                  </span>
++                </>
++              ) : null}
++            </button>
++          </ComposerBanner.Content>
++
++          <ComposerBanner.Actions>
++            {startedAtMs !== null ? (
++              <span
++                ref={tickTextContent(
++                  (nowMs) => formatDuration(Math.max(1_000, nowMs - startedAtMs), resolve),
++                  true,
++                )}
++                className="pe-1 text-2xs tabular-nums text-muted-foreground"
++              />
++            ) : null}
++            {props.showScrollToBottom ? (
++              <Button
++                size="icon-xs"
++                variant="ghost"
++                aria-label={gt("Jump to latest output")}
++                onClick={props.onJumpToBottom}
++              >
++                <ArrowDownIcon className="size-3.5" />
++              </Button>
++            ) : null}
++          </ComposerBanner.Actions>
++        </ComposerBanner.Row>
++      </ComposerBanner.Root>
++    </ComposerBanner.Attachment>
++  );
++}
+-- 
+2.43.0
+

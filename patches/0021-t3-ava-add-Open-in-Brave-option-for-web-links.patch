@@ -1,0 +1,448 @@
+From e555d103be676bffaeee508de69ddb10f31dc961 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:17 +0000
+Subject: [PATCH 21/33] t3-ava: add Open in Brave option for web links
+
+---
+ apps/desktop/src/electron/ElectronShell.ts    | 48 +++++++++++++++++++
+ apps/desktop/src/ipc/DesktopIpcHandlers.ts    |  2 +
+ apps/desktop/src/ipc/channels.ts              |  1 +
+ apps/desktop/src/ipc/methods/window.ts        |  9 ++++
+ apps/desktop/src/preload.ts                   |  1 +
+ apps/web/src/browser/browserLinkTarget.ts     |  3 +-
+ apps/web/src/browser/useOpenLink.ts           |  4 ++
+ apps/web/src/components/ChatMarkdown.tsx      | 34 +++++++++----
+ .../chat/externalLinkContextMenu.ts           | 22 +++++++--
+ .../pullRequest/pullRequestLinkContextMenu.ts |  9 +++-
+ .../settings/IntegrationsSettings.tsx         |  3 +-
+ apps/web/src/localApi.ts                      | 18 +++++++
+ packages/contracts/src/ipc.ts                 |  2 +
+ packages/contracts/src/settings.ts            |  2 +-
+ 14 files changed, 140 insertions(+), 18 deletions(-)
+
+diff --git a/apps/desktop/src/electron/ElectronShell.ts b/apps/desktop/src/electron/ElectronShell.ts
+index b10bde6fe6..0fdc5dff6c 100644
+--- a/apps/desktop/src/electron/ElectronShell.ts
++++ b/apps/desktop/src/electron/ElectronShell.ts
+@@ -1,3 +1,6 @@
++// @effect-diagnostics-next-line nodeBuiltinImport:off
++import * as NodeChildProcess from "node:child_process";
++import * as HostProcess from "@t3tools/shared/HostProcess";
+ import { MAC_PERMISSION_SETTINGS_URLS } from "../permissions/MacPermission.ts";
+ import {
+   isLocalEditorFileUrl,
+@@ -73,6 +76,51 @@ export const parseWebExternalUrl = (rawUrl: unknown): Option.Option<string> =>
+     SAFE_WEB_PROTOCOLS.has(new URL(url).protocol),
+   );
+ 
++/** Opens an http(s) URL specifically in Brave Browser, falling back to the system default browser. */
++export const openExternalInBrave = Effect.fn("ElectronShell.openExternalInBrave")(function* (
++  rawUrl: unknown,
++) {
++  const parsed = parseWebExternalUrl(rawUrl);
++  if (Option.isNone(parsed)) return false;
++  const webUrl = parsed.value;
++  const platform = yield* HostProcess.Platform;
++  return yield* Effect.promise(
++    () =>
++      new Promise<boolean>((resolve) => {
++        const tryFallback = () => {
++          void Electron.shell.openExternal(webUrl).then(
++            () => resolve(true),
++            () => resolve(false),
++          );
++        };
++        if (platform === "darwin") {
++          NodeChildProcess.execFile("open", ["-a", "Brave Browser", "--", webUrl], (err) => {
++            if (err) tryFallback();
++            else resolve(true);
++          });
++          return;
++        }
++        if (platform === "win32") {
++          NodeChildProcess.execFile("cmd", ["/c", "start", "", "brave", webUrl], (err) => {
++            if (err) tryFallback();
++            else resolve(true);
++          });
++          return;
++        }
++        NodeChildProcess.execFile("brave-browser", [webUrl], (err) => {
++          if (!err) {
++            resolve(true);
++            return;
++          }
++          NodeChildProcess.execFile("brave", [webUrl], (err2) => {
++            if (err2) tryFallback();
++            else resolve(true);
++          });
++        });
++      }),
++  );
++});
++
+ export class ElectronShell extends Context.Service<
+   ElectronShell,
+   {
+diff --git a/apps/desktop/src/ipc/DesktopIpcHandlers.ts b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
+index 9ffc466d5a..75a73f7b08 100644
+--- a/apps/desktop/src/ipc/DesktopIpcHandlers.ts
++++ b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
+@@ -50,6 +50,7 @@ import {
+   getPrimaryPasteEnabled,
+   getWindowFullscreenState,
+   openExternal,
++  openInBrave,
+   readMedia,
+   restartAudioService,
+   openSystemSettings,
+@@ -163,6 +164,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
+   yield* ipc.handle(setTheme);
+   yield* ipc.handle(showContextMenu);
+   yield* ipc.handle(openExternal);
++  yield* ipc.handle(openInBrave);
+   yield* ipc.handle(readMedia);
+   yield* ipc.handle(receiveProviderAuthCallback);
+   yield* ipc.handle(cancelProviderAuthCallback);
+diff --git a/apps/desktop/src/ipc/channels.ts b/apps/desktop/src/ipc/channels.ts
+index d590591f59..5305cd84f2 100644
+--- a/apps/desktop/src/ipc/channels.ts
++++ b/apps/desktop/src/ipc/channels.ts
+@@ -6,6 +6,7 @@ export const PICK_THEME_FILES_CHANNEL = "desktop:pick-theme-files";
+ export const SET_THEME_CHANNEL = "desktop:set-theme";
+ export const CONTEXT_MENU_CHANNEL = "desktop:context-menu";
+ export const OPEN_EXTERNAL_CHANNEL = "desktop:open-external";
++export const OPEN_IN_BRAVE_CHANNEL = "desktop:open-in-brave";
+ export const READ_MEDIA_CHANNEL = "desktop:read-media";
+ export const OPEN_SYSTEM_SETTINGS_CHANNEL = "desktop:open-system-settings";
+ export const PROBE_REMOTE_EDITORS_CHANNEL = "desktop:probe-remote-editors";
+diff --git a/apps/desktop/src/ipc/methods/window.ts b/apps/desktop/src/ipc/methods/window.ts
+index ba465a4eb2..4cd9e026dc 100644
+--- a/apps/desktop/src/ipc/methods/window.ts
++++ b/apps/desktop/src/ipc/methods/window.ts
+@@ -384,6 +384,15 @@ export const openExternal = DesktopIpc.makeIpcMethod({
+   }),
+ });
+ 
++export const openInBrave = DesktopIpc.makeIpcMethod({
++  channel: IpcChannels.OPEN_IN_BRAVE_CHANNEL,
++  payload: Schema.String,
++  result: Schema.Boolean,
++  handler: Effect.fn("desktop.ipc.window.openInBrave")(function* (url) {
++    return yield* ElectronShell.openExternalInBrave(url);
++  }),
++});
++
+ const READ_MEDIA_MAX_BYTES = 256 * 1024 * 1024;
+ 
+ // No URL field: media URLs can carry signed query tokens.
+diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
+index ab472baabe..ca93d7ef33 100644
+--- a/apps/desktop/src/preload.ts
++++ b/apps/desktop/src/preload.ts
+@@ -261,6 +261,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
+     ipcRenderer.invoke(IpcChannels.CANCEL_PROVIDER_AUTH_CALLBACK_CHANNEL, url),
+   startFileDrag: (input) => ipcRenderer.invoke(IpcChannels.START_FILE_DRAG_CHANNEL, input),
+   openExternal: (url: string) => ipcRenderer.invoke(IpcChannels.OPEN_EXTERNAL_CHANNEL, url),
++  openInBrave: (url: string) => ipcRenderer.invoke(IpcChannels.OPEN_IN_BRAVE_CHANNEL, url),
+   readMedia: (url: string) => ipcRenderer.invoke(IpcChannels.READ_MEDIA_CHANNEL, url),
+   checkSystemPermission: (pane: string) =>
+     ipcRenderer.invoke(IpcChannels.CHECK_SYSTEM_PERMISSION_CHANNEL, pane),
+diff --git a/apps/web/src/browser/browserLinkTarget.ts b/apps/web/src/browser/browserLinkTarget.ts
+index 74330bf3ed..3b9af47cf1 100644
+--- a/apps/web/src/browser/browserLinkTarget.ts
++++ b/apps/web/src/browser/browserLinkTarget.ts
+@@ -24,9 +24,10 @@ export interface ResolveLinkTargetInput {
+ 
+ export function resolveLinkTarget(input: ResolveLinkTargetInput): BrowserLinkTarget {
+   if (input.event.metaKey || input.event.ctrlKey || input.event.button === 1) return "system";
++  if (!isWebUrl(input.url)) return "system";
++  if (input.preference === "brave") return "brave";
+   if (input.preference !== "app") return "system";
+   if (!input.canOpenInApp) return "system";
+-  if (!isWebUrl(input.url)) return "system";
+   return "app";
+ }
+ 
+diff --git a/apps/web/src/browser/useOpenLink.ts b/apps/web/src/browser/useOpenLink.ts
+index 9405435e7e..1402e568ac 100644
+--- a/apps/web/src/browser/useOpenLink.ts
++++ b/apps/web/src/browser/useOpenLink.ts
+@@ -53,6 +53,10 @@ export function useOpenLink(threadRef: ScopedThreadRef | null | undefined): (
+     }
+     const api = readLocalApi();
+     if (!api) throw new Error(m(msg("Link opening is unavailable.")));
++    if (target === "brave" && api.shell.openInBrave) {
++      await api.shell.openInBrave(url);
++      return;
++    }
+     await api.shell.openExternal(url);
+   };
+ }
+diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
+index dced0ba85e..2ed5be8d5d 100644
+--- a/apps/web/src/components/ChatMarkdown.tsx
++++ b/apps/web/src/components/ChatMarkdown.tsx
+@@ -1423,14 +1423,29 @@ const CHAT_MARKDOWN_COMPONENTS = {
+               return;
+             }
+             if (event.defaultPrevented) return;
+-            if (
+-              resolveLinkTarget({
+-                url: href,
+-                event,
+-                preference: linkTargetPreference,
+-                canOpenInApp: canOpenInPreview,
+-              }) !== "app"
+-            ) {
++            const linkTarget = resolveLinkTarget({
++              url: href,
++              event,
++              preference: linkTargetPreference,
++              canOpenInApp: canOpenInPreview,
++            });
++            if (linkTarget === "brave") {
++              const api = readLocalApi();
++              if (api?.shell.openInBrave) {
++                event.preventDefault();
++                event.stopPropagation();
++                void api.shell
++                  .openInBrave(href)
++                  .catch((cause) =>
++                    reportMarkdownActionFailure(
++                      { operation: "open-link-external", target: href },
++                      cause,
++                    ),
++                  );
++                return;
++              }
++            }
++            if (linkTarget !== "app") {
+               // Open desktop Alt-clicks before Chromium downloads them so link routers can read the held key.
+               // Editor links also go over IPC: the desktop popup handler only passes web links.
+               if (isElectron && (event.altKey || isLocalEditorFileHref(href))) {
+@@ -1505,6 +1520,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
+                 }
+               },
+               openExternal: (target) => api.shell.openExternal(target),
++              openInBrave: isElectron && api.shell.openInBrave
++                ? (target) => api.shell.openInBrave!(target)
++                : undefined,
+               copyLink: (target) =>
+                 writeTextToClipboard(target, {
+                   target: "link",
+diff --git a/apps/web/src/components/chat/externalLinkContextMenu.ts b/apps/web/src/components/chat/externalLinkContextMenu.ts
+index ed65545552..02d713d408 100644
+--- a/apps/web/src/components/chat/externalLinkContextMenu.ts
++++ b/apps/web/src/components/chat/externalLinkContextMenu.ts
+@@ -6,6 +6,7 @@ import { m } from "../../i18n/messages";
+ type ExternalLinkContextMenuAction =
+   | "open-in-preview"
+   | "open-external"
++  | "open-in-brave"
+   | "copy-link"
+   | "link-to-thread"
+   | "unlink-from-thread";
+@@ -21,6 +22,7 @@ type ExternalLinkContextMenuFailureOperation =
+ const FAILURE_OPERATION_BY_ACTION = {
+   "open-in-preview": "open-link-in-preview",
+   "open-external": "open-link-external",
++  "open-in-brave": "open-link-external",
+   "copy-link": "copy-link",
+   "link-to-thread": "link-pull-request-to-thread",
+   "unlink-from-thread": "unlink-pull-request-from-thread",
+@@ -29,17 +31,19 @@ const FAILURE_OPERATION_BY_ACTION = {
+ const EXTERNAL_LINK_CONTEXT_MENU_ITEMS = [
+   { id: "open-in-preview", label: msg("Open in integrated browser") },
+   { id: "open-external", label: msg("Open in system browser") },
++  { id: "open-in-brave", label: msg("Open in Brave") },
+   { id: "copy-link", label: msg("Copy Link") },
+ ] as const satisfies readonly ContextMenuItem<ExternalLinkContextMenuAction>[];
+ 
+ function externalLinkContextMenuItems(options: {
+   readonly canOpenInPreview: boolean;
++  readonly canOpenInBrave: boolean;
+   readonly threadLinkAction?: "link-to-thread" | "unlink-from-thread" | undefined;
+ }): readonly ContextMenuItem<ExternalLinkContextMenuAction>[] {
+-  const items = (
+-    options.canOpenInPreview
+-      ? EXTERNAL_LINK_CONTEXT_MENU_ITEMS
+-      : EXTERNAL_LINK_CONTEXT_MENU_ITEMS.filter((item) => item.id !== "open-in-preview")
++  const items = EXTERNAL_LINK_CONTEXT_MENU_ITEMS.filter(
++    (item) =>
++      (options.canOpenInPreview || item.id !== "open-in-preview") &&
++      (options.canOpenInBrave || item.id !== "open-in-brave"),
+   ).map((item) => ({ id: item.id, label: m(item.label) }));
+   if (options.threadLinkAction === undefined) return items;
+   return [
+@@ -65,6 +69,7 @@ interface ShowExternalLinkContextMenuOptions {
+   ) => Promise<ExternalLinkContextMenuAction | null>;
+   readonly openInPreview: (href: string) => Promise<void>;
+   readonly openExternal: (href: string) => Promise<void>;
++  readonly openInBrave?: ((href: string) => Promise<void>) | undefined;
+   readonly copyLink: (href: string) => Promise<unknown>;
+   readonly updateThreadLink?: (href: string, linked: boolean) => Promise<void>;
+   readonly reportFailure: (
+@@ -100,6 +105,7 @@ export async function showExternalLinkContextMenu({
+   showContextMenu,
+   openInPreview,
+   openExternal,
++  openInBrave,
+   copyLink,
+   updateThreadLink,
+   reportFailure,
+@@ -107,7 +113,11 @@ export async function showExternalLinkContextMenu({
+   let action: ExternalLinkContextMenuAction | null;
+   try {
+     action = await showContextMenu(
+-      externalLinkContextMenuItems({ canOpenInPreview, threadLinkAction }),
++      externalLinkContextMenuItems({
++        canOpenInPreview,
++        canOpenInBrave: openInBrave !== undefined,
++        threadLinkAction,
++      }),
+       position,
+     );
+   } catch (cause) {
+@@ -120,6 +130,8 @@ export async function showExternalLinkContextMenu({
+       await openInPreview(href);
+     } else if (action === "open-external") {
+       await openExternal(href);
++    } else if (action === "open-in-brave") {
++      await (openInBrave ? openInBrave(href) : openExternal(href));
+     } else if (action === "copy-link") {
+       await copyLink(href);
+     } else if (action === "link-to-thread" || action === "unlink-from-thread") {
+diff --git a/apps/web/src/components/pullRequest/pullRequestLinkContextMenu.ts b/apps/web/src/components/pullRequest/pullRequestLinkContextMenu.ts
+index 8e883ca8cd..2d1da9f420 100644
+--- a/apps/web/src/components/pullRequest/pullRequestLinkContextMenu.ts
++++ b/apps/web/src/components/pullRequest/pullRequestLinkContextMenu.ts
+@@ -12,7 +12,7 @@ import { readLocalApi } from "~/localApi";
+ 
+ import { toastManager } from "../ui/toast";
+ 
+-export type PullRequestLinkContextMenuAction = "copy-link" | "open-external";
++export type PullRequestLinkContextMenuAction = "copy-link" | "open-external" | "open-in-brave";
+ 
+ export const openOnHostLabel = (
+   host: SourceControlDefinition,
+@@ -24,10 +24,12 @@ export const openOnHostLabel = (
+ 
+ function pullRequestLinkContextMenuItems(
+   openLabel: string,
++  canOpenInBrave: boolean,
+ ): readonly ContextMenuItem<PullRequestLinkContextMenuAction>[] {
+   return [
+     { id: "copy-link", label: m(msg("Copy link")), icon: "copy" },
+     { id: "open-external", label: openLabel },
++    ...(canOpenInBrave ? [{ id: "open-in-brave" as const, label: m(msg("Open in Brave")) }] : []),
+   ];
+ }
+ 
+@@ -44,10 +46,11 @@ export async function showPullRequestLinkContextMenu({
+ }): Promise<void> {
+   const api = readLocalApi();
+   if (!api) return;
++  const canOpenInBrave = typeof window !== "undefined" && Boolean(window.desktopBridge?.openInBrave);
+   let action: PullRequestLinkContextMenuAction | null = null;
+   try {
+     action = await api.contextMenu.show(
+-      pullRequestLinkContextMenuItems(openLabel),
++      pullRequestLinkContextMenuItems(openLabel, canOpenInBrave),
+       position,
+       source,
+     );
+@@ -62,6 +65,8 @@ export async function showPullRequestLinkContextMenu({
+         failureMessage: msg("Failed to copy link to the clipboard."),
+       });
+     else if (action === "open-external") await api.shell.openExternal(url);
++    else if (action === "open-in-brave")
++      await (api.shell.openInBrave ? api.shell.openInBrave(url) : api.shell.openExternal(url));
+   } catch {
+     toastManager.add({
+       type: "error",
+diff --git a/apps/web/src/components/settings/IntegrationsSettings.tsx b/apps/web/src/components/settings/IntegrationsSettings.tsx
+index a6dd44b5e2..ca0526e8db 100644
+--- a/apps/web/src/components/settings/IntegrationsSettings.tsx
++++ b/apps/web/src/components/settings/IntegrationsSettings.tsx
+@@ -699,6 +699,7 @@ function BrowserRecordingFrameRateSetting({ disabled }: { readonly disabled: boo
+ 
+ const LINK_TARGET_LABELS: Readonly<Record<BrowserLinkTarget, string>> = {
+   system: msg("Your default browser"),
++  brave: "Brave",
+   app: "T3 Code",
+ };
+ 
+@@ -729,7 +730,7 @@ function BrowserLinkTargetSetting({ disabled }: { readonly disabled: boolean })
+           disabled={disabled}
+           value={linkTarget}
+           onValueChange={(value) => {
+-            if (value === "system" || value === "app") {
++            if (value === "system" || value === "app" || value === "brave") {
+               updateSettings({ browserLinkTarget: value });
+             }
+           }}
+diff --git a/apps/web/src/localApi.ts b/apps/web/src/localApi.ts
+index 457c6cea47..83a9ba127c 100644
+--- a/apps/web/src/localApi.ts
++++ b/apps/web/src/localApi.ts
+@@ -38,6 +38,24 @@ export function createLocalApi(): LocalApi {
+         if (!isWebUrl(url)) throw new Error(m(msg("Unable to open link.")));
+         window.open(url, "_blank", "noopener,noreferrer");
+       },
++      openInBrave: async (url) => {
++        if (window.desktopBridge?.openInBrave) {
++          const opened = await window.desktopBridge.openInBrave(url);
++          if (!opened) {
++            throw new Error(m(msg("Unable to open link in Brave.")));
++          }
++          return;
++        }
++        if (window.desktopBridge) {
++          const opened = await window.desktopBridge.openExternal(url);
++          if (!opened) {
++            throw new Error(m(msg("Unable to open link.")));
++          }
++          return;
++        }
++        if (!isWebUrl(url)) throw new Error(m(msg("Unable to open link.")));
++        window.open(url, "_blank", "noopener,noreferrer");
++      },
+       openSystemSettings: async (pane) => {
+         if (!window.desktopBridge) {
+           throw new Error(m(msg("Unable to open System Settings.")));
+diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
+index adbb28bbf1..bb0fac97b7 100644
+--- a/packages/contracts/src/ipc.ts
++++ b/packages/contracts/src/ipc.ts
+@@ -1208,6 +1208,7 @@ export interface DesktopBridge {
+   cancelProviderAuthCallback: (authorizationUrl: string) => Promise<void>;
+   startFileDrag: (input: { environmentId: EnvironmentId; path: string }) => Promise<boolean>;
+   openExternal: (url: string) => Promise<boolean>;
++  openInBrave?: (url: string) => Promise<boolean>;
+   /** Reads http(s) media in the main process, outside renderer CORS and CSP; null on network failure. */
+   readMedia: (url: string) => Promise<DesktopMediaRead | null>;
+   openSystemSettings: (pane: SystemSettingsPane) => Promise<boolean>;
+@@ -1439,6 +1440,7 @@ export interface LocalApi {
+   };
+   shell: {
+     openExternal: (url: string) => Promise<void>;
++    openInBrave?: (url: string) => Promise<void>;
+     openSystemSettings: (pane: SystemSettingsPane) => Promise<void>;
+   };
+   contextMenu: {
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index b5625927c4..e8b4885e40 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -364,7 +364,7 @@ export {
+   BrowserRecordingFrameRate,
+   DEFAULT_BROWSER_RECORDING_FRAME_RATE,
+ } from "./preview.ts";
+-export const BrowserLinkTarget = Schema.Literals(["system", "app"]);
++export const BrowserLinkTarget = Schema.Literals(["system", "app", "brave"]);
+ export type BrowserLinkTarget = typeof BrowserLinkTarget.Type;
+ export const DEFAULT_BROWSER_LINK_TARGET: BrowserLinkTarget = "system";
+ /**
+-- 
+2.43.0
+

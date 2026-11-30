@@ -1,0 +1,327 @@
+From bb1fa2c99b7e27f50913230d397cb88764ec78d6 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:13 +0000
+Subject: [PATCH 04/33] t3-ava: quieter sidebar rows setting
+
+---
+ apps/web/src/components/Sidebar.tsx           |  4 ++
+ .../components/settings/SettingsPanels.tsx    | 32 ++++++++++++++++
+ .../src/components/settings/settingsSearch.ts |  8 ++++
+ .../sidebar/SidebarProjectFolderHeader.tsx    | 11 ++++--
+ .../components/sidebar/SidebarThreadRow.tsx   | 38 +++++++++++--------
+ packages/contracts/src/settings.ts            |  2 +
+ 6 files changed, 76 insertions(+), 19 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 9668d8fb52..3f19668dcb 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -1010,6 +1010,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   });
+   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
+   const folderRowsMultiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
++  const quietSidebarRows = useClientSettings((settings) => settings.sidebarQuietRows);
+   const newThreadContext = useHandleNewThread();
+   // Row callbacks capture only the handler; the rest of the context changes with the route.
+   const { handleNewThread } = newThreadContext;
+@@ -3395,6 +3396,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                     return (
+                       <SidebarSearchResultRow
+                         isSettled={settledThreadKeys.has(threadKey)}
++                        quietRows={quietSidebarRows}
+                         key={threadKey}
+                         thread={thread}
+                         project={
+@@ -3558,6 +3560,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                           }
+                           thread={thread}
+                           variant={rowVariant}
++                          quietRows={quietSidebarRows}
+                           navigationParent={
+                             folderRow ??
+                             (section === "working" || section === "snoozed" || section === "settled"
+@@ -3672,6 +3675,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                               onReorder={
+                                 projectSortOrder === "manual" ? reorderProjectFolder : undefined
+                               }
++                              quietRows={quietSidebarRows}
+                             />,
+                           );
+                           for (const thread of folder.threads) {
+diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
+index 10d4e2c6fa..1e69c9df38 100644
+--- a/apps/web/src/components/settings/SettingsPanels.tsx
++++ b/apps/web/src/components/settings/SettingsPanels.tsx
+@@ -547,6 +547,9 @@ export function useSettingsRestore(onRestored?: () => void) {
+     ...(settings.sidebarWorkingShelfEnabled !== DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled
+       ? [gt("Working section")]
+       : []),
++    ...(settings.sidebarQuietRows !== DEFAULT_UNIFIED_SETTINGS.sidebarQuietRows
++      ? [gt("Quieter sidebar rows")]
++      : []),
+     ...(settings.sidebarAutoSettleAfterDays !== DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays
+       ? [gt("Auto-settle inactive threads")]
+       : []),
+@@ -739,6 +742,7 @@ export function useSettingsRestore(onRestored?: () => void) {
+       sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
+       sidebarProjectSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder,
+       sidebarWorkingShelfEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled,
++      sidebarQuietRows: DEFAULT_UNIFIED_SETTINGS.sidebarQuietRows,
+       sidebarAutoSettleAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
+       sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
+       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
+@@ -985,6 +989,34 @@ export function GeneralSettingsPanel() {
+             />
+           }
+         />
++        <SettingsRow
++          {...setting("sidebar-quiet-rows")}
++          description={
++            <T>
++              Hide project icons and Done/Working status labels in the sidebar. Urgent statuses
++              such as Approval, Input, and Failed still show.
++            </T>
++          }
++          resetAction={
++            settings.sidebarQuietRows !== DEFAULT_UNIFIED_SETTINGS.sidebarQuietRows ? (
++              <SettingResetButton
++                ariaLabel={gt("Reset quieter sidebar rows to default")}
++                onClick={() =>
++                  updateSettings({
++                    sidebarQuietRows: DEFAULT_UNIFIED_SETTINGS.sidebarQuietRows,
++                  })
++                }
++              />
++            ) : null
++          }
++          control={
++            <Switch
++              checked={settings.sidebarQuietRows}
++              onCheckedChange={(checked) => updateSettings({ sidebarQuietRows: Boolean(checked) })}
++              aria-label={gt("Quieter sidebar rows")}
++            />
++          }
++        />
+       </SettingsSection>
+ 
+       <SettingsSection id="confirmations" title={gt("Confirmations")}>
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index a7629c16be..c33a08464b 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -506,6 +506,14 @@ export const SETTINGS_SEARCH_ITEMS = [
+     to: "/settings/general",
+     searchTerms: [msg("hide fold running monitoring threads inbox sidebar shelf")],
+   },
++  {
++    id: "sidebar-quiet-rows",
++    title: msg("Quieter sidebar rows"),
++    to: "/settings/general",
++    searchTerms: [
++      msg("hide project icons done working status labels minimal clean quiet sidebar rows"),
++    ],
++  },
+   {
+     id: "boring-sidebar",
+     title: msg("Boring sidebar (group by project)"),
+diff --git a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+index ec1fed35cc..32864b31a6 100644
+--- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+@@ -52,18 +52,20 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+     source: ContextMenuSource,
+   ) => void;
+   /** Set when project order is manual: a folder dropped on this one moves next to it. */
+-  onReorder?: (draggedProjectKey: string, target: SidebarProjectSnapshot) => void;
++  onReorder?: ((draggedProjectKey: string, target: SidebarProjectSnapshot) => void) | undefined;
++  /** Hide project icons and quiet Done/Working indicators. */
++  quietRows?: boolean | undefined;
+ }) {
+   const gt = useGT();
+   const m = useMessages();
+-  const { group, collapsed, hiddenThreads } = props;
++  const { group, collapsed, hiddenThreads, quietRows = false } = props;
+   const rowId = sidebarFolderRowId(group.projectKey);
+   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+   const [isDropTarget, setIsDropTarget] = useState(false);
+   const reorderable = props.onReorder !== undefined;
+   const acceptsFolderDrop = (event: DragEvent) =>
+     reorderable && event.dataTransfer.types.includes(PROJECT_FOLDER_DRAG_TYPE);
+-  const dot = collapsed
++  const rawDot = collapsed
+     ? resolveSidebarFolderDot(
+         hiddenThreads.map((thread) => ({
+           ...thread,
+@@ -76,6 +78,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+         })),
+       )
+     : null;
++  const dot = quietRows && (rawDot === "unread" || rawDot === "working") ? null : rawDot;
+   return (
+     <li
+       data-testid="sidebar-project-folder"
+@@ -124,7 +127,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+           isDropTarget && "ring-1 ring-inset ring-primary/70",
+         )}
+       >
+-        <ProjectFavicon project={group} className="size-4 shrink-0" />
++        {quietRows ? null : <ProjectFavicon project={group} className="size-4 shrink-0" />}
+         <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
+           {group.displayName}
+         </span>
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 0be1b2cb3a..7985c2da42 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -609,6 +609,7 @@ type SidebarThreadRowProps = {
+   // "folder" is a one-line row inside a boring sidebar project folder;
+   // "folder-multiline" adds the card's environment and PR line under it.
+   variant: "card" | "slim" | "folder" | "folder-multiline";
++  quietRows?: boolean;
+   navigationParent?: string | undefined;
+   variantAction: SidebarSweepAction;
+   settlementSupported: boolean;
+@@ -879,7 +880,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                           className: "text-success-foreground",
+                         }
+                       : null;
+-  const isWokeStatus = topStatus?.icon === "woke";
++  const visibleTopStatus =
++    props.quietRows &&
++    topStatus !== null &&
++    (topStatus.icon === "done" || topStatus.icon === "working")
++      ? null
++      : topStatus;
++  const isWokeStatus = visibleTopStatus?.icon === "woke";
+ 
+   const branchMismatch = resolveLocalCheckoutBranchMismatch({
+     effectiveEnvMode: thread.worktreePath === null ? "local" : "worktree",
+@@ -1368,7 +1375,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                   ? "flex flex-col justify-center px-2.5 py-1.5"
+                   : "flex h-9 items-center gap-2.5 px-2.5",
+                 // Lines titles up with the folder name, past its chevron and icon.
+-                inFolder && "ps-9",
++                inFolder && (props.quietRows ? "ps-5" : "ps-9"),
+               )}
+               onClick={handleClick}
+               onPointerEnter={intentPrefetch.onPointerEnter}
+@@ -1382,7 +1389,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+         >
+           {/* `contents` keeps one-line rows a single flex row. */}
+           <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
+-            {inFolder ? null : (
++            {inFolder || props.quietRows ? null : (
+               <span
+                 className={cn(
+                   "flex shrink-0 items-center transition-opacity",
+@@ -1453,16 +1460,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                         </>
+                       }
+                     />
+-                  ) : inFolder && topStatus ? (
++                  ) : inFolder && visibleTopStatus ? (
+                     // Folder rows have no status line, so the status takes the time slot.
+                     <span
+                       className={cn(
+                         "inline-flex items-center gap-1 text-xs font-medium",
+-                        topStatus.className,
++                        visibleTopStatus.className,
+                       )}
+                     >
+-                      <TopStatusIcon icon={topStatus.icon} className="size-3" />
+-                      {topStatus.label}
++                      <TopStatusIcon icon={visibleTopStatus.icon} className="size-3" />
++                      {visibleTopStatus.label}
+                     </span>
+                   ) : (
+                     <span className="text-xs">
+@@ -1595,7 +1602,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+         >
+           <div className="flex h-5 min-w-0 items-center gap-1.5">
+             {draftIndicator}
+-            {props.project ? (
++            {props.project && !props.quietRows ? (
+               <ProjectFavicon project={props.project} className="size-4 shrink-0" />
+             ) : null}
+             {/* Left of the status slot, the pin would slide when hover swaps the
+@@ -1631,7 +1638,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                 >
+                   {pendingSync ? (
+                     <PendingSyncLabel />
+-                  ) : topStatus ? (
++                  ) : visibleTopStatus ? (
+                     isWokeStatus ? (
+                       <SharedTooltipTrigger
+                         render={
+@@ -1641,11 +1648,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                             onClick={handleAcknowledgeWokeClick}
+                             className={cn(
+                               "inline-flex cursor-pointer items-center gap-1 rounded-sm font-medium outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+-                              topStatus.className,
++                              visibleTopStatus.className,
+                             )}
+                           >
+                             <AlarmClockIcon aria-hidden className="size-4 shrink-0" />
+-                            <span role="status">{topStatus.label}</span>
++                            <span role="status">{visibleTopStatus.label}</span>
+                           </button>
+                         }
+                         label={
+@@ -1658,14 +1665,14 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                       <span
+                         className={cn(
+                           "inline-flex items-center gap-1 font-medium",
+-                          topStatus.className,
++                          visibleTopStatus.className,
+                         )}
+                       >
+-                        <TopStatusIcon icon={topStatus.icon} className="size-4" />
++                        <TopStatusIcon icon={visibleTopStatus.icon} className="size-4" />
+                         {/* Not a live region: a collapsed sidebar is inert, so
+                             BackgroundThreadAnnouncer and the open thread's
+                             timeline speak status changes instead. */}
+-                        {topStatus.label}
++                        {visibleTopStatus.label}
+                         {status === "preparing" || status === "working" ? (
+                           <span aria-hidden>
+                             <WorkingDuration
+@@ -1785,6 +1792,7 @@ const scrollHighlightedResultIntoView = (node: HTMLLIElement | null) => {
+ 
+ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
+   isSettled: boolean;
++  quietRows?: boolean;
+   thread: SidebarThreadSummary;
+   project: EnvironmentProject | null;
+   projectDisplayName: string | null;
+@@ -1944,7 +1952,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
+           />
+         }
+       >
+-        {props.project ? (
++        {props.project && !props.quietRows ? (
+           <ProjectFavicon
+             project={props.project}
+             className={cn(
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 0f5f3d5b3e..41b830d479 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -599,6 +599,7 @@ export const ClientSettingsSchema = Schema.Struct({
+     Schema.withDecodingDefault(Effect.succeed({})),
+   ),
+   sidebarWorkingShelfEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
++  sidebarQuietRows: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+   sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(
+     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE)),
+   ),
+@@ -2220,6 +2221,7 @@ export const ClientSettingsPatch = Schema.Struct({
+   threadDetailsUsageEnabled: Schema.optionalKey(Schema.Boolean),
+   threadDetailsItems: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
+   sidebarWorkingShelfEnabled: Schema.optionalKey(Schema.Boolean),
++  sidebarQuietRows: Schema.optionalKey(Schema.Boolean),
+   sidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
+   sidebarProjectGroupingOverrides: Schema.optionalKey(
+     Schema.Record(TrimmedNonEmptyString, SidebarProjectGroupingOverride),
+-- 
+2.43.0
+

@@ -1,0 +1,306 @@
+From f82062220804ebb9b933b3f2a7cc7deebfed1f4b Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:20 +0000
+Subject: [PATCH 33/33] t3-ava: click-to-load remote chat media, disable
+
+---
+ apps/desktop/src/electron/ElectronShell.ts    |  2 +-
+ apps/web/src/components/ChatMarkdown.tsx      |  2 +
+ .../src/components/chat/ChatMarkdownMedia.tsx | 57 ++++++++++++++
+ packages/shared/src/favicon.test.ts           | 28 +++----
+ packages/shared/src/favicon.ts                | 74 +++----------------
+ 5 files changed, 86 insertions(+), 77 deletions(-)
+
+diff --git a/apps/desktop/src/electron/ElectronShell.ts b/apps/desktop/src/electron/ElectronShell.ts
+index 0fdc5dff6c..d7e6812e75 100644
+--- a/apps/desktop/src/electron/ElectronShell.ts
++++ b/apps/desktop/src/electron/ElectronShell.ts
+@@ -101,7 +101,7 @@ export const openExternalInBrave = Effect.fn("ElectronShell.openExternalInBrave"
+           return;
+         }
+         if (platform === "win32") {
+-          NodeChildProcess.execFile("cmd", ["/c", "start", "", "brave", webUrl], (err) => {
++          NodeChildProcess.execFile("brave.exe", [webUrl], (err) => {
+             if (err) tryFallback();
+             else resolve(true);
+           });
+diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
+index 2ed5be8d5d..6d64c47086 100644
+--- a/apps/web/src/components/ChatMarkdown.tsx
++++ b/apps/web/src/components/ChatMarkdown.tsx
+@@ -1788,6 +1788,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+             alt={altText}
+             copyMarkdown={copyMarkdown}
+             originalUrl={originalUrl}
++            requireClickToLoad={originalUrl !== undefined}
+             style={authoredSizeStyle}
+             actionsSource={actionsSource}
+           />
+@@ -1805,6 +1806,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+           imageProps={imageProps}
+           actionsSource={actionsSource}
+           originalUrl={originalUrl}
++          requireClickToLoad={originalUrl !== undefined}
+           onImageExpand={imageExpand}
+         />
+       );
+diff --git a/apps/web/src/components/chat/ChatMarkdownMedia.tsx b/apps/web/src/components/chat/ChatMarkdownMedia.tsx
+index 78093d0bc9..3b4275c467 100644
+--- a/apps/web/src/components/chat/ChatMarkdownMedia.tsx
++++ b/apps/web/src/components/chat/ChatMarkdownMedia.tsx
+@@ -185,6 +185,15 @@ const CHAT_MARKDOWN_IMAGE_FRAME_CLASS_NAME = cn(
+  * the same file keeps the decoded image on screen while the new bytes arrive,
+  * and a different file starts from the slot again.
+  */
++function remoteMediaHostLabel(url: string | null | undefined): string | null {
++  if (!url) return null;
++  try {
++    return new URL(url).hostname || null;
++  } catch {
++    return null;
++  }
++}
++
+ export function ChatMarkdownImage(props: {
+   readonly src: string | null;
+   readonly sourceFailed?: boolean | undefined;
+@@ -201,15 +210,38 @@ export function ChatMarkdownImage(props: {
+     | undefined;
+   readonly actionsSource: MediaActionSource;
+   readonly originalUrl?: string | undefined;
++  readonly requireClickToLoad?: boolean | undefined;
+   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
+ }) {
+   const gt = useGT();
+   const m = useMessages();
++  const [remoteAllowed, setRemoteAllowed] = useState(false);
+   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+   const src = props.src ?? loadedSrc;
+   const failed = props.sourceFailed === true || (src !== null && failedSrc === src);
+   const settled = src !== null && !failed && (!props.standalone || loadedSrc !== null);
++
++  if (props.requireClickToLoad && !remoteAllowed) {
++    const host = remoteMediaHostLabel(props.originalUrl ?? props.src);
++    const buttonLabel = host
++      ? gt("Load remote image from {host}", { host })
++      : gt("Load remote image");
++    return (
++      <button
++        type="button"
++        data-markdown-copy={props.copyMarkdown}
++        data-remote-media-gate="image"
++        onClick={() => setRemoteAllowed(true)}
++        className={cn(
++          CHAT_MARKDOWN_MEDIA_LAYOUT_CLASS_NAME,
++          "cursor-pointer rounded-md border border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs text-foreground/80 transition-colors hover:bg-muted hover:text-foreground",
++        )}
++      >
++        {props.alt.trim() ? `${buttonLabel} (${props.alt.trim()})` : buttonLabel}
++      </button>
++    );
++  }
+   // Cached images are complete before `onLoad` can fire.
+   const markLoadedIfComplete = (image: HTMLImageElement | null) => {
+     if (!image) return;
+@@ -315,6 +347,7 @@ export function ChatMarkdownVideo(props: {
+   readonly alt: string;
+   readonly copyMarkdown: string | undefined;
+   readonly originalUrl?: string | undefined;
++  readonly requireClickToLoad?: boolean | undefined;
+   readonly sourceFailed?: boolean | undefined;
+   readonly unavailableDetail?: string | undefined;
+   readonly style?: CSSProperties | undefined;
+@@ -322,6 +355,30 @@ export function ChatMarkdownVideo(props: {
+   readonly actionsSource?: MediaActionSource | undefined;
+   readonly onRetry?: (() => Promise<unknown>) | undefined;
+ }) {
++  const gt = useGT();
++  const [remoteAllowed, setRemoteAllowed] = useState(false);
++
++  if (props.requireClickToLoad && !remoteAllowed) {
++    const host = remoteMediaHostLabel(props.originalUrl ?? props.src);
++    const buttonLabel = host
++      ? gt("Load remote video from {host}", { host })
++      : gt("Load remote video");
++    return (
++      <button
++        type="button"
++        data-markdown-copy={props.copyMarkdown}
++        data-remote-media-gate="video"
++        onClick={() => setRemoteAllowed(true)}
++        className={cn(
++          CHAT_MARKDOWN_MEDIA_LAYOUT_CLASS_NAME,
++          "cursor-pointer rounded-md border border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs text-foreground/80 transition-colors hover:bg-muted hover:text-foreground",
++        )}
++      >
++        {props.alt.trim() ? `${buttonLabel} (${props.alt.trim()})` : buttonLabel}
++      </button>
++    );
++  }
++
+   return (
+     <MediaVideoPlayer
+       key={props.mediaIdentity ?? props.copyMarkdown ?? props.src}
+diff --git a/packages/shared/src/favicon.test.ts b/packages/shared/src/favicon.test.ts
+index ab6e576756..b4304fd5dc 100644
+--- a/packages/shared/src/favicon.test.ts
++++ b/packages/shared/src/favicon.test.ts
+@@ -3,10 +3,8 @@ import { describe, expect, it } from "@effect/vitest";
+ import { faviconUrlForOrigin, toolActivityFaviconUrl } from "./favicon.ts";
+ 
+ describe("faviconUrlForOrigin", () => {
+-  it("sends only the public hostname and requested size, never the port", () => {
+-    expect(faviconUrlForOrigin("https://github.com:8443/pingdotgg/t3code?private=query", 64)).toBe(
+-      "https://www.google.com/s2/favicons?domain=github.com&sz=64",
+-    );
++  it("disables external Google favicon requests for privacy", () => {
++    expect(faviconUrlForOrigin("https://github.com:8443/pingdotgg/t3code?private=query", 64)).toBeNull();
+   });
+ 
+   // regression: #5838 no favicon request for missing or non-http origins
+@@ -19,27 +17,29 @@ describe("faviconUrlForOrigin", () => {
+ });
+ 
+ describe("toolActivityFaviconUrl", () => {
+-  it("uses the page origin instead of a third-party favicon service", () => {
+-    expect(toolActivityFaviconUrl({ pageUrl: "https://example.com/docs/page?q=1" }, "light")).toBe(
+-      "https://example.com/favicon.ico",
+-    );
+-    expect(toolActivityFaviconUrl({ pageUrl: "http://localhost:5173/app" }, "light")).toBe(
+-      "http://localhost:5173/favicon.ico",
+-    );
++  it("blocks automatic remote and local-network favicon fetches", () => {
++    expect(toolActivityFaviconUrl({ pageUrl: "https://example.com/docs/page?q=1" }, "light")).toBeNull();
++    expect(toolActivityFaviconUrl({ pageUrl: "http://localhost:5173/app" }, "light")).toBeNull();
+   });
+ 
+-  it("accepts provider-supplied image URLs but rejects extension URLs", () => {
++  it("allows inline data: icons while rejecting remote and extension URLs", () => {
++    expect(
++      toolActivityFaviconUrl(
++        { pageUrl: "https://example.com/docs", faviconUrl: "data:image/png;base64,AA==" },
++        "light",
++      ),
++    ).toBe("data:image/png;base64,AA==");
+     expect(
+       toolActivityFaviconUrl(
+         { pageUrl: "https://example.com/docs", faviconUrl: "https://example.com/icon.png" },
+         "light",
+       ),
+-    ).toBe("https://example.com/icon.png");
++    ).toBeNull();
+     expect(
+       toolActivityFaviconUrl(
+         { pageUrl: "https://example.com/docs", faviconUrl: "chrome-extension://example/_favicon/" },
+         "light",
+       ),
+-    ).toBe("https://example.com/favicon.ico");
++    ).toBeNull();
+   });
+ });
+diff --git a/packages/shared/src/favicon.ts b/packages/shared/src/favicon.ts
+index 214214f86a..ebf509fafc 100644
+--- a/packages/shared/src/favicon.ts
++++ b/packages/shared/src/favicon.ts
+@@ -1,52 +1,18 @@
+-import { isPublicFaviconHost } from "./hostClassification.ts";
+-
+-function faviconUrlForPage(rawUrl: string | null | undefined, _size = 32): string | null {
+-  if (!rawUrl || rawUrl.length > 4096) return null;
+-  try {
+-    const pageUrl = new URL(rawUrl);
+-    if (pageUrl.protocol !== "http:" && pageUrl.protocol !== "https:") return null;
+-    return new URL("/favicon.ico", pageUrl.origin).href;
+-  } catch {
+-    return null;
+-  }
+-}
+-
+-const THEMED_FAVICON_BY_HOSTNAME: Readonly<
+-  Record<string, Readonly<{ light: string; dark: string }>>
+-> = {
+-  "github.com": {
+-    light: "https://github.githubassets.com/favicons/favicon.svg",
+-    dark: "https://github.githubassets.com/favicons/favicon-dark.svg",
+-  },
+-};
+-
+-function themedFaviconUrlForPage(
+-  rawUrl: string | null | undefined,
+-  appearance: "light" | "dark",
+-): string | null {
+-  if (!rawUrl || rawUrl.length > 4096) return null;
+-  try {
+-    const pageUrl = new URL(rawUrl);
+-    if (pageUrl.protocol !== "http:" && pageUrl.protocol !== "https:") return null;
+-    return THEMED_FAVICON_BY_HOSTNAME[pageUrl.hostname.toLowerCase()]?.[appearance] ?? null;
+-  } catch {
+-    return null;
+-  }
+-}
+-
+-/** Accepts image URLs supplied by a trusted provider event. */
+-function explicitFaviconUrl(rawUrl: string | null | undefined): string | null {
++/** Accepts only inline data: image URLs (no outbound favicon network requests). */
++function explicitDataFaviconUrl(rawUrl: string | null | undefined): string | null {
+   if (!rawUrl || rawUrl.length > 4096) return null;
+   try {
+     const url = new URL(rawUrl);
+-    return url.protocol === "http:" || url.protocol === "https:" || url.protocol === "data:"
+-      ? url.href
+-      : null;
++    return url.protocol === "data:" ? url.href : null;
+   } catch {
+     return null;
+   }
+ }
+ 
++/**
++ * T3 Ava privacy hardening: never make automatic outbound requests to Google's
++ * favicon service or visited site origins just to display link/tool icons.
++ */
+ export function toolActivityFaviconUrl(
+   icon: {
+     readonly pageUrl: string;
+@@ -54,32 +20,16 @@ export function toolActivityFaviconUrl(
+     readonly faviconUrlDark?: string | undefined;
+   },
+   appearance: "light" | "dark",
+-  size = 32,
++  _size = 32,
+ ): string | null {
+   if (appearance === "dark") {
+     return (
+-      explicitFaviconUrl(icon.faviconUrlDark) ??
+-      themedFaviconUrlForPage(icon.pageUrl, "dark") ??
+-      explicitFaviconUrl(icon.faviconUrl) ??
+-      faviconUrlForPage(icon.pageUrl, size)
++      explicitDataFaviconUrl(icon.faviconUrlDark) ?? explicitDataFaviconUrl(icon.faviconUrl)
+     );
+   }
+-  return (
+-    explicitFaviconUrl(icon.faviconUrl) ??
+-    themedFaviconUrlForPage(icon.pageUrl, "light") ??
+-    faviconUrlForPage(icon.pageUrl, size)
+-  );
++  return explicitDataFaviconUrl(icon.faviconUrl);
+ }
+ 
+-export function faviconUrlForOrigin(rawUrl: string | null | undefined, size = 32): string | null {
+-  if (!rawUrl) return null;
+-  try {
+-    const url = new URL(rawUrl);
+-    if (!url.hostname) return null;
+-    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+-    if (!isPublicFaviconHost(url.hostname)) return null;
+-    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(url.hostname)}&sz=${size}`;
+-  } catch {
+-    return null;
+-  }
++export function faviconUrlForOrigin(_rawUrl: string | null | undefined, _size = 32): string | null {
++  return null;
+ }
+-- 
+2.43.0
+

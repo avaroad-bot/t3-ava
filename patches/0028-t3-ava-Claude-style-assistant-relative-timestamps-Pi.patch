@@ -1,0 +1,720 @@
+From 385dea023bff3462f6b42765a63ec23bda58163d Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:19 +0000
+Subject: [PATCH 28/33] t3-ava: Claude-style assistant relative timestamps, Pin
+
+---
+ .../src/components/chat/MessagesTimeline.tsx  |  15 ++-
+ .../components/chat/TimelineAssistantRows.tsx | 112 ++++++++++++++++--
+ .../chat/TimelinePinnedMessagesBar.tsx        | 103 ++++++++++++++++
+ apps/web/src/lib/speechReadAloud.test.ts      |  26 ++++
+ apps/web/src/lib/speechReadAloud.ts           |  98 +++++++++++++++
+ apps/web/src/timestampFormat.test.ts          |  16 +++
+ apps/web/src/timestampFormat.ts               |  39 ++++++
+ apps/web/src/uiStateStore.test.ts             |  17 +++
+ apps/web/src/uiStateStore.ts                  |  45 +++++++
+ 9 files changed, 460 insertions(+), 11 deletions(-)
+ create mode 100644 apps/web/src/components/chat/TimelinePinnedMessagesBar.tsx
+ create mode 100644 apps/web/src/lib/speechReadAloud.test.ts
+ create mode 100644 apps/web/src/lib/speechReadAloud.ts
+
+diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
+index 07e42d0a65..c6fa6eb821 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -11,6 +11,7 @@ import { MarkdownFindContext } from "./markdownFindContext";
+ import { useChatCanvas } from "./ChatCanvasContext";
+ import { WorkLogBlock } from "./WorkLog";
+ import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
++import { TimelinePinnedMessagesBar } from "./TimelinePinnedMessagesBar";
+ import type { WorktreeSetupSnapshot } from "@t3tools/contracts";
+ import { deriveTimelineMinimapItems } from "./timelineMinimapItems";
+ import {
+@@ -23,7 +24,7 @@ import {
+   type RunId,
+   ThreadId,
+ } from "@t3tools/contracts";
+-import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
++import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+ import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
+ import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
+ import { observeResize } from "~/lib/observeResize";
+@@ -1492,6 +1493,18 @@ const ConversationTimeline = memo(function ConversationTimeline({
+                 onCite={onCiteAssistantText}
+               />
+             ) : null}
++            <TimelinePinnedMessagesBar
++              threadKey={citationThreadRef ? scopedThreadKey(citationThreadRef) : null}
++              rows={rows}
++              onJumpToRowIndex={(rowIndex) => {
++                navigateTimeline();
++                void listRef.current?.scrollToIndex({
++                  index: rowIndex,
++                  animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
++                  viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
++                });
++              }}
++            />
+             <LegendList<MessagesTimelineRow>
+               ref={setTimelineList}
+               data={rows}
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 4b9d9c3753..64c96ebb07 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -1,14 +1,22 @@
++import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+ import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
+-import { MessageId, type TurnItemId } from "@t3tools/contracts";
++import { MessageId, type TimestampFormat, type TurnItemId } from "@t3tools/contracts";
+ import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
+ import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
+ import { T, useGT, useMessages } from "gt-react";
+ import { use, useState } from "react";
+ import { type ChatMessage } from "../../types";
+ import ChatMarkdown from "../ChatMarkdown";
+-import { GitForkIcon, ReplyIcon } from "lucide-react";
++import { GitForkIcon, PinIcon, ReplyIcon, Volume2Icon, VolumeXIcon } from "lucide-react";
+ import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
+ import { responseContextRecord } from "~/lib/composerContextRecords";
++import {
++  isSpeechReadAloudSupported,
++  toggleSpeechReadAloud,
++  useActiveSpeechMessageId,
++} from "~/lib/speechReadAloud";
++import { useNowMinute } from "../../hooks/useNowMinute";
++import { useUiStateStore } from "../../uiStateStore";
+ import { Button } from "../ui/button";
+ import { ProposedPlanCard } from "./ProposedPlanCard";
+ import { HtmlRenderFrame } from "./HtmlRenderFrame";
+@@ -18,7 +26,10 @@ import { MessageCopyButton } from "./MessageCopyButton";
+ import { AssistantCitationSource } from "./AssistantCitationSource";
+ import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
+ import { cn } from "~/lib/utils";
+-import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
++import {
++  formatChatTimestampTooltip,
++  formatLongRelativeTimeLabel,
++} from "../../timestampFormat";
+ import { readThreadTurnItems } from "../../state/entities";
+ import { useV2ItemSupport } from "../../state/v2ItemSupport";
+ import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
+@@ -214,7 +225,6 @@ function AssistantMessageMeta({
+   alwaysVisible?: boolean;
+ }) {
+   const ctx = use(TimelineRowCtx);
+-  const m = useMessages();
+ 
+   return (
+     <div
+@@ -237,21 +247,103 @@ function AssistantMessageMeta({
+       {projectedItem?.item.type === "assistant_message" ? (
+         <AssistantForkButton projectedItem={projectedItem} />
+       ) : null}
++      {!message.streaming && ctx.threadRef ? (
++        <AssistantPinButton threadKey={scopedThreadKey(ctx.threadRef)} messageId={message.id} />
++      ) : null}
++      {!message.streaming ? <AssistantReadAloudButton message={message} /> : null}
+       {!message.streaming && projectedItem ? (
+         <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+       ) : null}
+       {!message.streaming && (
+-        <SharedTooltipTrigger
+-          render={<p className="text-muted-foreground text-xs tabular-nums" />}
+-          label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
+-        >
+-          {formatDayAwareTimestamp(message.updatedAt, ctx.timestampFormat, undefined, undefined, m)}
+-        </SharedTooltipTrigger>
++        <AssistantRelativeTimestamp
++          isoDate={message.updatedAt}
++          timestampFormat={ctx.timestampFormat}
++        />
+       )}
+     </div>
+   );
+ }
+ 
++function AssistantRelativeTimestamp({
++  isoDate,
++  timestampFormat,
++}: {
++  isoDate: string;
++  timestampFormat: TimestampFormat;
++}) {
++  const m = useMessages();
++  const nowMinute = useNowMinute();
++  const nowMs = Date.parse(nowMinute);
++  const label = formatLongRelativeTimeLabel(
++    isoDate,
++    Number.isFinite(nowMs) ? nowMs : undefined,
++    m,
++  );
++  return (
++    <SharedTooltipTrigger
++      render={<p className="text-muted-foreground text-xs tabular-nums" />}
++      label={formatChatTimestampTooltip(isoDate, timestampFormat, m)}
++    >
++      {label}
++    </SharedTooltipTrigger>
++  );
++}
++
++function AssistantPinButton({ threadKey, messageId }: { threadKey: string; messageId: string }) {
++  const gt = useGT();
++  const isPinned = useUiStateStore(
++    (state) => state.pinnedMessageIdsByThreadKey[threadKey]?.includes(messageId) ?? false,
++  );
++  const togglePinnedMessage = useUiStateStore((state) => state.togglePinnedMessage);
++  const label = isPinned ? gt("Unpin message") : gt("Pin message");
++  return (
++    <SharedTooltipTrigger
++      render={
++        <Button
++          type="button"
++          size="xs"
++          variant={isPinned ? "ghost" : "ghost-muted"}
++          aria-label={label}
++          aria-pressed={isPinned}
++          onClick={() => togglePinnedMessage(threadKey, messageId)}
++        />
++      }
++      label={label}
++    >
++      <PinIcon className={cn("size-3", isPinned && "fill-current text-foreground")} />
++    </SharedTooltipTrigger>
++  );
++}
++
++function AssistantReadAloudButton({ message }: { message: ChatMessage }) {
++  const gt = useGT();
++  const activeSpeechMessageId = useActiveSpeechMessageId();
++  if (!isSpeechReadAloudSupported() || !message.text.trim()) return null;
++  const speaking = activeSpeechMessageId === message.id;
++  const label = speaking ? gt("Stop reading aloud") : gt("Read aloud");
++  return (
++    <SharedTooltipTrigger
++      render={
++        <Button
++          type="button"
++          size="xs"
++          variant={speaking ? "ghost" : "ghost-muted"}
++          aria-label={label}
++          aria-pressed={speaking}
++          onClick={() => toggleSpeechReadAloud(message.id, message.text)}
++        />
++      }
++      label={label}
++    >
++      {speaking ? (
++        <VolumeXIcon className="size-3 animate-pulse text-foreground" />
++      ) : (
++        <Volume2Icon className="size-3" />
++      )}
++    </SharedTooltipTrigger>
++  );
++}
++
+ function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemId: TurnItemId }) {
+   const ctx = use(TimelineRowCtx);
+   const gt = useGT();
+diff --git a/apps/web/src/components/chat/TimelinePinnedMessagesBar.tsx b/apps/web/src/components/chat/TimelinePinnedMessagesBar.tsx
+new file mode 100644
+index 0000000000..d47815d08e
+--- /dev/null
++++ b/apps/web/src/components/chat/TimelinePinnedMessagesBar.tsx
+@@ -0,0 +1,103 @@
++import { useGT } from "gt-react";
++import { PinIcon, XIcon } from "lucide-react";
++import { useState } from "react";
++
++import { useUiStateStore } from "../../uiStateStore";
++import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
++import type { TimelineRow } from "./timelineRowContext";
++
++interface PinnedMessageEntry {
++  readonly messageId: string;
++  readonly rowIndex: number;
++  readonly excerpt: string;
++}
++
++function summarizePinnedExcerpt(text: string): string {
++  const singleLine = text.replace(/\s+/g, " ").trim();
++  if (singleLine.length <= 96) return singleLine;
++  return `${singleLine.slice(0, 95).trimEnd()}…`;
++}
++
++export function TimelinePinnedMessagesBar({
++  threadKey,
++  rows,
++  onJumpToRowIndex,
++}: {
++  readonly threadKey: string | null;
++  readonly rows: ReadonlyArray<TimelineRow>;
++  readonly onJumpToRowIndex: (rowIndex: number) => void;
++}) {
++  const gt = useGT();
++  const [open, setOpen] = useState(false);
++  const pinnedIds = useUiStateStore((state) =>
++    threadKey ? state.pinnedMessageIdsByThreadKey[threadKey] : undefined,
++  );
++  const togglePinnedMessage = useUiStateStore((state) => state.togglePinnedMessage);
++
++  if (!threadKey || !pinnedIds || pinnedIds.length === 0) return null;
++
++  const pinnedSet = new Set(pinnedIds);
++  const entries: PinnedMessageEntry[] = [];
++  for (let index = 0; index < rows.length; index++) {
++    const row = rows[index];
++    if (row?.kind !== "message" || row.message.role !== "assistant") continue;
++    if (!pinnedSet.has(row.message.id)) continue;
++    entries.push({
++      messageId: row.message.id,
++      rowIndex: index,
++      excerpt: summarizePinnedExcerpt(row.message.text) || gt("(empty response)"),
++    });
++  }
++
++  if (entries.length === 0) return null;
++
++  return (
++    <div className="pointer-events-none absolute top-2 right-5 z-20 flex justify-end">
++      <Popover open={open} onOpenChange={setOpen}>
++        <PopoverTrigger
++          render={
++            <button
++              type="button"
++              className="pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-background/90 px-2.5 py-1 text-xs font-medium text-muted-foreground shadow-xs backdrop-blur-sm transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
++            />
++          }
++        >
++          <PinIcon className="size-3 fill-current" />
++          <span>{gt("{count} pinned", { count: entries.length })}</span>
++        </PopoverTrigger>
++        <PopoverPopup align="end" side="bottom" sideOffset={6} className="w-80">
++          <div className="px-1 py-0.5 text-xs font-medium text-muted-foreground">
++            {gt("Pinned messages")}
++          </div>
++          <div className="flex max-h-64 flex-col gap-0.5 overflow-y-auto">
++            {entries.map((entry) => (
++              <div
++                key={entry.messageId}
++                className="group flex items-start gap-1 rounded-md px-2 py-1.5 text-xs hover:bg-accent"
++              >
++                <button
++                  type="button"
++                  onClick={() => {
++                    setOpen(false);
++                    onJumpToRowIndex(entry.rowIndex);
++                  }}
++                  className="min-w-0 flex-1 cursor-pointer text-left text-foreground/90 hover:text-foreground"
++                >
++                  {entry.excerpt}
++                </button>
++                <button
++                  type="button"
++                  aria-label={gt("Unpin message")}
++                  onClick={() => togglePinnedMessage(threadKey, entry.messageId)}
++                  className="mt-0.5 shrink-0 cursor-pointer rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-background/60 hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
++                >
++                  <XIcon className="size-3" />
++                </button>
++              </div>
++            ))}
++          </div>
++        </PopoverPopup>
++      </Popover>
++    </div>
++  );
++}
+diff --git a/apps/web/src/lib/speechReadAloud.test.ts b/apps/web/src/lib/speechReadAloud.test.ts
+new file mode 100644
+index 0000000000..3e390e3f7a
+--- /dev/null
++++ b/apps/web/src/lib/speechReadAloud.test.ts
+@@ -0,0 +1,26 @@
++import { describe, expect, it } from "vite-plus/test";
++import { stripMarkdownForSpeech } from "./speechReadAloud";
++
++describe("stripMarkdownForSpeech", () => {
++  it("strips markdown formatting while preserving readable text", () => {
++    const input = [
++      "## Summary",
++      "",
++      "Check **StatusBot** at [the link](https://example.com) and `00-notes.md`.",
++      "",
++      "> Quoted note",
++      "- First item",
++      "```ts",
++      "const x = 1;",
++      "```",
++    ].join("\n");
++    expect(stripMarkdownForSpeech(input)).toBe(
++      "Summary Check StatusBot at the link and 00-notes.md. Quoted note First item const x = 1;",
++    );
++  });
++
++  it("drops long fenced code blocks cleanly", () => {
++    const longCode = "```ts\n" + "const value = 1234567890;\n".repeat(10) + "```";
++    expect(stripMarkdownForSpeech(`Before.\n\n${longCode}\n\nAfter.`)).toBe("Before. After.");
++  });
++});
+diff --git a/apps/web/src/lib/speechReadAloud.ts b/apps/web/src/lib/speechReadAloud.ts
+new file mode 100644
+index 0000000000..99f160b8ee
+--- /dev/null
++++ b/apps/web/src/lib/speechReadAloud.ts
+@@ -0,0 +1,98 @@
++import { useSyncExternalStore } from "react";
++
++let activeMessageId: string | null = null;
++const listeners = new Set<() => void>();
++
++function notify(): void {
++  for (const listener of listeners) {
++    listener();
++  }
++}
++
++export function isSpeechReadAloudSupported(): boolean {
++  return (
++    typeof window !== "undefined" &&
++    typeof window.speechSynthesis !== "undefined" &&
++    typeof SpeechSynthesisUtterance !== "undefined"
++  );
++}
++
++export function stripMarkdownForSpeech(markdown: string): string {
++  return markdown
++    .replace(/```[\s\S]*?```/g, (block) => {
++      const inner = block.replace(/^```[^\n]*\n?/, "").replace(/\n?```$/, "").trim();
++      return inner.length > 0 && inner.length <= 120 ? inner : "";
++    })
++    .replace(/`([^`]+)`/g, "$1")
++    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
++    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
++    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
++    .replace(/^\s*>\s?/gm, "")
++    .replace(/^\s*[-*+]\s+/gm, "")
++    .replace(/(\*\*|__|\*|_|~~)/g, "")
++    .replace(/<[^>]+>/g, " ")
++    .replace(/\s+/g, " ")
++    .trim();
++}
++
++export function stopSpeechReadAloud(): void {
++  if (isSpeechReadAloudSupported()) {
++    try {
++      window.speechSynthesis.cancel();
++    } catch {}
++  }
++  if (activeMessageId !== null) {
++    activeMessageId = null;
++    notify();
++  }
++}
++
++export function toggleSpeechReadAloud(messageId: string, markdown: string): void {
++  if (!isSpeechReadAloudSupported()) return;
++  if (activeMessageId === messageId) {
++    stopSpeechReadAloud();
++    return;
++  }
++  const spoken = stripMarkdownForSpeech(markdown);
++  if (spoken.length === 0) {
++    stopSpeechReadAloud();
++    return;
++  }
++  try {
++    window.speechSynthesis.cancel();
++    const utterance = new SpeechSynthesisUtterance(spoken);
++    activeMessageId = messageId;
++    notify();
++    const clearIfCurrent = () => {
++      if (activeMessageId === messageId) {
++        activeMessageId = null;
++        notify();
++      }
++    };
++    utterance.onend = clearIfCurrent;
++    utterance.onerror = clearIfCurrent;
++    window.speechSynthesis.speak(utterance);
++  } catch {
++    activeMessageId = null;
++    notify();
++  }
++}
++
++function subscribeSpeechReadAloud(listener: () => void): () => void {
++  listeners.add(listener);
++  return () => {
++    listeners.delete(listener);
++  };
++}
++
++function getActiveSpeechMessageId(): string | null {
++  return activeMessageId;
++}
++
++export function useActiveSpeechMessageId(): string | null {
++  return useSyncExternalStore(
++    subscribeSpeechReadAloud,
++    getActiveSpeechMessageId,
++    () => null,
++  );
++}
+diff --git a/apps/web/src/timestampFormat.test.ts b/apps/web/src/timestampFormat.test.ts
+index e94bffea49..4fb139f0f7 100644
+--- a/apps/web/src/timestampFormat.test.ts
++++ b/apps/web/src/timestampFormat.test.ts
+@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
+ import {
+   formatChatTimestampTooltip,
+   formatDayAwareTimestamp,
++  formatLongRelativeTimeLabel,
+   formatUpcomingTimestamp,
+ } from "./timestampFormat";
+ 
+@@ -100,3 +101,18 @@ describe("timestamps after the system time zone changes", () => {
+     );
+   });
+ });
++
++describe("formatLongRelativeTimeLabel", () => {
++  const now = Date.parse("2026-11-28T19:00:00.000Z");
++
++  it("formats long relative phrases cleanly", () => {
++    expect(formatLongRelativeTimeLabel("2026-11-28T18:59:30.000Z", now)).toBe("just now");
++    expect(formatLongRelativeTimeLabel("2026-11-28T18:59:00.000Z", now)).toBe("1 minute ago");
++    expect(formatLongRelativeTimeLabel("2026-11-28T18:45:00.000Z", now)).toBe("15 minutes ago");
++    expect(formatLongRelativeTimeLabel("2026-11-28T18:00:00.000Z", now)).toBe("1 hour ago");
++    expect(formatLongRelativeTimeLabel("2026-11-28T16:00:00.000Z", now)).toBe("3 hours ago");
++    expect(formatLongRelativeTimeLabel("2026-11-27T19:00:00.000Z", now)).toBe("1 day ago");
++    expect(formatLongRelativeTimeLabel("2026-11-25T19:00:00.000Z", now)).toBe("3 days ago");
++    expect(formatLongRelativeTimeLabel("2026-11-14T19:00:00.000Z", now)).toBe("2 weeks ago");
++  });
++});
+diff --git a/apps/web/src/timestampFormat.ts b/apps/web/src/timestampFormat.ts
+index 273b598936..f43824ad3d 100644
+--- a/apps/web/src/timestampFormat.ts
++++ b/apps/web/src/timestampFormat.ts
+@@ -403,6 +403,45 @@ export function formatRelativeTimeLabel(
+   return elapsedMs === null ? "" : relativeElapsedLabel(elapsedMs, resolve);
+ }
+ 
++/** Claude-style long relative phrase ("just now", "5 minutes ago", "3 hours ago", "2 days ago"). */
++export function formatLongRelativeTimeLabel(
++  isoDate: string,
++  nowMs: number = Date.now(),
++  resolve: MessageResolver = m,
++): string {
++  const date = parseTimestampDate(isoDate);
++  if (!date) return "";
++  const elapsedMs = Math.max(0, nowMs - date.getTime());
++  const seconds = Math.floor(elapsedMs / 1000);
++  if (seconds < 60) return resolve(msg("just now"));
++  const minutes = Math.floor(seconds / 60);
++  if (minutes < 60) {
++    return resolve(
++      msg("{count, plural, one {# minute ago} other {# minutes ago}}", { count: minutes }),
++    );
++  }
++  const hours = Math.floor(minutes / 60);
++  if (hours < 24) {
++    return resolve(msg("{count, plural, one {# hour ago} other {# hours ago}}", { count: hours }));
++  }
++  const days = Math.floor(hours / 24);
++  if (days < 7) {
++    return resolve(msg("{count, plural, one {# day ago} other {# days ago}}", { count: days }));
++  }
++  const weeks = Math.floor(days / 7);
++  if (days < 30) {
++    return resolve(msg("{count, plural, one {# week ago} other {# weeks ago}}", { count: weeks }));
++  }
++  const months = Math.floor(days / 30);
++  if (days < 365) {
++    return resolve(
++      msg("{count, plural, one {# month ago} other {# months ago}}", { count: months }),
++    );
++  }
++  const years = Math.floor(days / 365);
++  return resolve(msg("{count, plural, one {# year ago} other {# years ago}}", { count: years }));
++}
++
+ export function formatElapsedDurationLabel(
+   isoDate: string,
+   nowMs: number = Date.now(),
+diff --git a/apps/web/src/uiStateStore.test.ts b/apps/web/src/uiStateStore.test.ts
+index 78f33b80da..8d6f3e54c3 100644
+--- a/apps/web/src/uiStateStore.test.ts
++++ b/apps/web/src/uiStateStore.test.ts
+@@ -12,6 +12,7 @@ import {
+   reorderProjects,
+   resolveProjectExpanded,
+   setProjectExpanded,
++  togglePinnedMessage,
+   type UiState,
+ } from "./uiStateStore";
+ 
+@@ -22,6 +23,7 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
+     sidebarProjectScopeKeys: [],
+     threadLastVisitedAtById: {},
+     threadParentByKey: {},
++    pinnedMessageIdsByThreadKey: {},
+     defaultAdvertisedEndpointKey: null,
+     pullRequestMergeMethod: "merge",
+     ...overrides,
+@@ -92,6 +94,18 @@ describe("uiStateStore pure functions", () => {
+ 
+     expect(next.projectOrder).toEqual([keyB, keyC, keyALocal, keyARemote]);
+   });
++
++  it("toggles pinned message ids per thread and prunes empty entries", () => {
++    const initial = makeUiState();
++    const pinnedOne = togglePinnedMessage(initial, "env:thread-1", "msg-1");
++    expect(pinnedOne.pinnedMessageIdsByThreadKey).toEqual({ "env:thread-1": ["msg-1"] });
++    const pinnedTwo = togglePinnedMessage(pinnedOne, "env:thread-1", "msg-2");
++    expect(pinnedTwo.pinnedMessageIdsByThreadKey).toEqual({ "env:thread-1": ["msg-1", "msg-2"] });
++    const unpinnedOne = togglePinnedMessage(pinnedTwo, "env:thread-1", "msg-1");
++    expect(unpinnedOne.pinnedMessageIdsByThreadKey).toEqual({ "env:thread-1": ["msg-2"] });
++    const cleared = togglePinnedMessage(unpinnedOne, "env:thread-1", "msg-2");
++    expect(cleared.pinnedMessageIdsByThreadKey).toEqual({});
++  });
+ });
+ 
+ describe("parsePersistedState", () => {
+@@ -118,6 +132,7 @@ describe("parsePersistedState", () => {
+         "environment:thread-1": "2026-02-25T12:35:00.000Z",
+       },
+       threadParentByKey: {},
++      pinnedMessageIdsByThreadKey: {},
+       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
+       sidebarProjectScopeKeys: [],
+       pullRequestMergeMethod: "merge",
+@@ -189,6 +204,7 @@ describe("uiStateStore persistence", () => {
+         "environment:thread-1": "2026-02-25T12:35:00.000Z",
+       },
+       threadParentByKey: {},
++      pinnedMessageIdsByThreadKey: {},
+       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
+     });
+ 
+@@ -206,6 +222,7 @@ describe("uiStateStore persistence", () => {
+         "environment:thread-1": "2026-02-25T12:35:00.000Z",
+       },
+       threadParentByKey: {},
++      pinnedMessageIdsByThreadKey: {},
+       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
+       sidebarProjectScopeKeys: [],
+       sidebarProjectScopeKey: null,
+diff --git a/apps/web/src/uiStateStore.ts b/apps/web/src/uiStateStore.ts
+index 5a96d83ceb..6d26841713 100644
+--- a/apps/web/src/uiStateStore.ts
++++ b/apps/web/src/uiStateStore.ts
+@@ -23,6 +23,7 @@ export interface PersistedUiState {
+   projectOrder?: string[];
+   threadLastVisitedAtById?: Record<string, string>;
+   threadParentByKey?: Record<string, string>;
++  pinnedMessageIdsByThreadKey?: Record<string, string[]>;
+   collapsedProjectCwds?: string[];
+   expandedProjectCwds?: string[];
+   projectOrderCwds?: string[];
+@@ -41,6 +42,7 @@ export interface UiProjectState {
+ export interface UiThreadState {
+   threadLastVisitedAtById: Record<string, string>;
+   threadParentByKey: Record<string, string>;
++  pinnedMessageIdsByThreadKey: Record<string, string[]>;
+ }
+ 
+ export interface UiEndpointState {
+@@ -60,6 +62,7 @@ const initialState: UiState = {
+   sidebarProjectScopeKeys: [],
+   threadLastVisitedAtById: {},
+   threadParentByKey: {},
++  pinnedMessageIdsByThreadKey: {},
+   defaultAdvertisedEndpointKey: null,
+   pullRequestMergeMethod: "merge",
+ };
+@@ -115,6 +118,21 @@ function sanitizeStringRecord(value: unknown): Record<string, string> {
+   );
+ }
+ 
++function sanitizeStringArrayRecord(value: unknown): Record<string, string[]> {
++  if (!value || typeof value !== "object") {
++    return {};
++  }
++  const result: Record<string, string[]> = {};
++  for (const [key, entry] of Object.entries(value)) {
++    if (key.length === 0) continue;
++    const sanitized = sanitizeStringArray(entry);
++    if (sanitized.length > 0) {
++      result[key] = sanitized;
++    }
++  }
++  return result;
++}
++
+ function sanitizeTimestampRecord(value: unknown): Record<string, string> {
+   if (!value || typeof value !== "object") {
+     return {};
+@@ -159,6 +177,7 @@ export function parsePersistedState(parsed: PersistedUiState): UiState {
+     projectOrder,
+     threadLastVisitedAtById: sanitizeTimestampRecord(parsed.threadLastVisitedAtById),
+     threadParentByKey: sanitizeStringRecord(parsed.threadParentByKey),
++    pinnedMessageIdsByThreadKey: sanitizeStringArrayRecord(parsed.pinnedMessageIdsByThreadKey),
+     defaultAdvertisedEndpointKey: sanitizeOptionalKey(parsed.defaultAdvertisedEndpointKey),
+     sidebarProjectScopeKeys: sanitizeStringArray(
+       parsed.sidebarProjectScopeKeys ?? [parsed.sidebarProjectScopeKey],
+@@ -203,6 +222,7 @@ export function persistState(state: UiState): void {
+         projectOrder: state.projectOrder,
+         threadLastVisitedAtById: state.threadLastVisitedAtById,
+         threadParentByKey: state.threadParentByKey,
++        pinnedMessageIdsByThreadKey: state.pinnedMessageIdsByThreadKey,
+         defaultAdvertisedEndpointKey: state.defaultAdvertisedEndpointKey,
+         sidebarProjectScopeKeys: state.sidebarProjectScopeKeys,
+         // Older clients read only this field.
+@@ -425,10 +445,33 @@ export function setThreadParent(
+   };
+ }
+ 
++export function togglePinnedMessage(
++  state: UiState,
++  threadKey: string,
++  messageId: string,
++): UiState {
++  if (threadKey.length === 0 || messageId.length === 0) return state;
++  const existing = state.pinnedMessageIdsByThreadKey[threadKey] ?? [];
++  const nextList = existing.includes(messageId)
++    ? existing.filter((id) => id !== messageId)
++    : [...existing, messageId];
++  const nextMap = { ...state.pinnedMessageIdsByThreadKey };
++  if (nextList.length === 0) {
++    delete nextMap[threadKey];
++  } else {
++    nextMap[threadKey] = nextList;
++  }
++  return {
++    ...state,
++    pinnedMessageIdsByThreadKey: nextMap,
++  };
++}
++
+ interface UiStateStore extends UiState {
+   markThreadVisited: (threadId: string, visitedAt: string) => void;
+   markThreadUnread: (threadId: string, latestTurnCompletedAt: string | null | undefined) => void;
+   setThreadParent: (childKey: string, parentKey: string | null) => void;
++  togglePinnedMessage: (threadKey: string, messageId: string) => void;
+   setDefaultAdvertisedEndpointKey: (key: string | null) => void;
+   setSidebarProjectScopeKeys: (projectKeys: readonly string[]) => void;
+   setPullRequestMergeMethod: (method: PullRequestMergeMethod) => void;
+@@ -449,6 +492,8 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
+     set((state) => markThreadUnread(state, threadId, latestTurnCompletedAt)),
+   setThreadParent: (childKey, parentKey) =>
+     set((state) => setThreadParent(state, childKey, parentKey)),
++  togglePinnedMessage: (threadKey, messageId) =>
++    set((state) => togglePinnedMessage(state, threadKey, messageId)),
+   setDefaultAdvertisedEndpointKey: (key) =>
+     set((state) => setDefaultAdvertisedEndpointKey(state, key)),
+   setSidebarProjectScopeKeys: (projectKeys) =>
+-- 
+2.43.0
+

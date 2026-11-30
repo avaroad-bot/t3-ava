@@ -1,0 +1,365 @@
+From 5390f9ccf3aaf3bdb712f567968c9723593d1f60 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:15 +0000
+Subject: [PATCH 14/33] t3-ava: Claude-style Quote selection popover and
+
+---
+ .../components/chat/AssistantCitationChip.tsx |  36 ++--
+ .../chat/AssistantCitationCommentEditor.tsx   | 164 ++++++++++++------
+ .../chat/AssistantSelectionToolbar.tsx        |   6 +-
+ .../chat/MessagesTimeline.browser.test.tsx    |   2 +-
+ apps/web/src/components/ui/popover.tsx        |   2 +-
+ 5 files changed, 126 insertions(+), 84 deletions(-)
+
+diff --git a/apps/web/src/components/chat/AssistantCitationChip.tsx b/apps/web/src/components/chat/AssistantCitationChip.tsx
+index 3bcc121599..2aa4af0443 100644
+--- a/apps/web/src/components/chat/AssistantCitationChip.tsx
++++ b/apps/web/src/components/chat/AssistantCitationChip.tsx
+@@ -94,21 +94,22 @@ function ResponseCard({
+         data-markdown-copy={cardCopyMarkdown}
+         // The response is findable in its own message; here it is clamped and mostly hidden.
+         data-thread-find-ignore
++        data-quote-blockquote="true"
+         aria-label={label}
+-        // The message's markdown styles colour and underline links; a card is neither.
+-        className="block min-w-0 rounded-lg bg-black/10 px-2.5 py-1.5 text-start text-sm text-muted-foreground! no-underline! wrap-break-word hover:bg-black/14 focus-visible:outline-2 focus-visible:outline-ring dark:bg-black/35 dark:hover:bg-black/50"
++        // The message's markdown styles colour and underline links; a quote is neither.
++        className="block min-w-0 border-l-2 border-muted-foreground/35 py-0.5 pl-3 text-start text-sm leading-snug text-muted-foreground! no-underline! wrap-break-word transition-colors hover:border-muted-foreground/60 hover:text-foreground/80! focus-visible:outline-2 focus-visible:outline-ring"
+       >
+         {title ? (
+-          <span className="block truncate text-xs font-medium text-foreground/80" dir="auto">
++          <span className="mb-0.5 block truncate text-xs font-medium text-foreground/80" dir="auto">
+             {title}
+           </span>
+         ) : null}
+-        <span className="line-clamp-2" dir={textDirection(citation.text)}>
++        <span className="line-clamp-4" dir={textDirection(citation.text)}>
+           {preview}
+         </span>
+       </Link>
+       {comment ? (
+-        <span className="mt-1.5 block whitespace-pre-wrap" dir={textDirection(comment)}>
++        <span className="mt-2 block whitespace-pre-wrap" dir={textDirection(comment)}>
+           {comment}
+         </span>
+       ) : null}
+@@ -116,7 +117,7 @@ function ResponseCard({
+   );
+ }
+ 
+-/** A passage quoted from a response, with its surrounding context and the user's comment. */
++/** A passage quoted from a response, rendered as a clean blockquote above the user's reply. */
+ export function AssistantCitationEmbed({
+   citation,
+   leading,
+@@ -127,7 +128,6 @@ export function AssistantCitationEmbed({
+   trailing: boolean;
+ }) {
+   const gt = useGT();
+-  const wholeResponse = citation.prefix === "" && citation.suffix === "";
+   const { comment, ...quoted } = citation;
+   return (
+     <ResponseCard
+@@ -138,19 +138,7 @@ export function AssistantCitationEmbed({
+       comment={comment}
+       leading={leading}
+       trailing={trailing}
+-      preview={
+-        wholeResponse ? (
+-          flat(citation.text)
+-        ) : (
+-          <>
+-            {citation.prefix ? `…${flat(citation.prefix)}` : null}
+-            <mark className="rounded-sm bg-foreground/12 px-0.5 text-foreground">
+-              {flat(citation.text)}
+-            </mark>
+-            {citation.suffix ? `${flat(citation.suffix)}…` : null}
+-          </>
+-        )
+-      }
++      preview={flat(citation.text)}
+     />
+   );
+ }
+@@ -253,8 +241,7 @@ export function AssistantCitationChip({
+         contextElement: activeSourceAnchor.source,
+         getBoundingClientRect: () => {
+           const rects = activeSourceAnchor.range.getClientRects();
+-          const rect =
+-            rects.item(rects.length - 1) ?? activeSourceAnchor.range.getBoundingClientRect();
++          const rect = rects.item(0) ?? activeSourceAnchor.range.getBoundingClientRect();
+           // Code blocks and tables scroll sideways inside the message, so the cited
+           // text can end in their hidden overflow. Base UI only shifts the popup while
+           // it still touches the anchor, so clamp the anchor to the message's width.
+@@ -311,8 +298,9 @@ export function AssistantCitationChip({
+               // The editor stays mounted while its voice setup dialog replaces the popover.
+               keepMounted
+               {...composerFloatingLayerProps}
+-              side={activeSourceAnchor ? "bottom" : "top"}
+-              align="end"
++              side="top"
++              align={activeSourceAnchor ? "center" : "end"}
++              sideOffset={8}
+               anchor={popupAnchor}
+               initialFocus={() => {
+                 const input = commentInputRef.current;
+diff --git a/apps/web/src/components/chat/AssistantCitationCommentEditor.tsx b/apps/web/src/components/chat/AssistantCitationCommentEditor.tsx
+index 67cb1559aa..37ffc24c42 100644
+--- a/apps/web/src/components/chat/AssistantCitationCommentEditor.tsx
++++ b/apps/web/src/components/chat/AssistantCitationCommentEditor.tsx
+@@ -1,5 +1,6 @@
+ import { ASSISTANT_CITATION_MAX_COMMENT_LENGTH, type AssistantCitation } from "@t3tools/contracts";
+ import { T, useGT, Var } from "gt-react";
++import { ArrowUpIcon, MessageSquarePlusIcon, XIcon } from "lucide-react";
+ import {
+   use,
+   useEffect,
+@@ -15,6 +16,7 @@ import { textDirection } from "~/textDirection";
+ 
+ import { ComposerContextActionsContext } from "../composerContextActions";
+ import { Button } from "../ui/button";
++import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+ 
+ /** Lets the popover finish a running dictation, instead of discarding it, when it is dismissed. */
+ export type AssistantCitationCommentDictation = {
+@@ -89,10 +91,13 @@ export function AssistantCitationCommentEditor({
+       if (text.length <= ASSISTANT_CITATION_MAX_COMMENT_LENGTH) (onSubmitAndSend ?? onSubmit)(text);
+     });
+   };
++  const quotedExcerpt = citation.text.replace(/\s+/g, " ").trim();
++  const canSendNow = Boolean(onSubmitAndSend) && comment.trim().length > 0 && !commentTooLong;
+ 
+   return (
+     <div
+       data-citation-comment-editor="true"
++      className="px-1 py-0.5"
+       onKeyDown={(event) => {
+         event.stopPropagation();
+         if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+@@ -103,70 +108,117 @@ export function AssistantCitationCommentEditor({
+         }
+       }}
+     >
+-      <textarea
+-        ref={textareaRef}
+-        readOnly={speech.freezesEditor}
+-        aria-label={gt("Comment on selected text")}
+-        aria-description={gt(
+-          "Enter to save the citation comment; Command/Ctrl+Enter to save and send; Shift+Enter for a new line.",
+-        )}
+-        aria-invalid={commentTooLong || undefined}
+-        placeholder={gt("Add an optional comment...")}
+-        rows={2}
+-        dir={textDirection(comment)}
+-        className="field-sizing-content block max-h-40 min-h-16 w-full resize-none bg-transparent px-1 py-1.5 text-base outline-none placeholder:text-muted-foreground sm:text-sm"
+-        value={comment}
+-        onChange={(event) => updateComment(event.currentTarget.value)}
+-        onKeyDown={(event) => {
+-          if (
+-            event.key === "Enter" &&
+-            !event.shiftKey &&
+-            !event.nativeEvent.isComposing &&
+-            event.keyCode !== 229
+-          ) {
+-            event.preventDefault();
+-            if (event.metaKey || event.ctrlKey) {
+-              submitAndSend();
+-            } else {
+-              submit();
++      <div className="mb-2.5 flex items-start gap-2">
++        <div
++          data-quote-preview="true"
++          className="min-w-0 flex-1 border-l-2 border-muted-foreground/35 py-0.5 pl-2.5 text-sm leading-snug text-muted-foreground"
++        >
++          <p className="line-clamp-2 wrap-break-word" dir={textDirection(quotedExcerpt)}>
++            {quotedExcerpt}
++          </p>
++        </div>
++        <Button
++          variant="ghost"
++          size="icon-xs"
++          // Escape cancels; keep Tab from the reply input going directly to the save action.
++          tabIndex={-1}
++          onPointerDown={(event) => event.preventDefault()}
++          onClick={onCancel}
++          aria-label={gt("Cancel")}
++        >
++          <XIcon aria-hidden="true" className="size-3.5 text-muted-foreground/70" />
++          <span className="sr-only">
++            <T>Cancel</T>
++          </span>
++        </Button>
++      </div>
++
++      <div className="flex items-end gap-1.5">
++        <textarea
++          ref={textareaRef}
++          readOnly={speech.freezesEditor}
++          aria-label={gt("Comment on selected text")}
++          aria-description={gt(
++            "Enter to save the quote to composer; Command/Ctrl+Enter to send immediately; Shift+Enter for a new line.",
++          )}
++          aria-invalid={commentTooLong || undefined}
++          placeholder={gt("Reply…")}
++          rows={1}
++          dir={textDirection(comment)}
++          className="field-sizing-content block max-h-36 min-h-7 min-w-0 flex-1 resize-none bg-transparent py-1 text-base leading-snug outline-none placeholder:text-muted-foreground sm:text-sm"
++          value={comment}
++          onChange={(event) => updateComment(event.currentTarget.value)}
++          onKeyDown={(event) => {
++            if (
++              event.key === "Enter" &&
++              !event.shiftKey &&
++              !event.nativeEvent.isComposing &&
++              event.keyCode !== 229
++            ) {
++              event.preventDefault();
++              if (event.metaKey || event.ctrlKey) {
++                submitAndSend();
++              } else {
++                submit();
++              }
+             }
+-          }
+-        }}
+-      />
++          }}
++        />
++        <div className="flex shrink-0 items-center gap-0.5 pb-0.5">
++          <TextFieldSpeechControls speech={speech} />
++          <Tooltip>
++            <TooltipTrigger
++              render={
++                <Button
++                  variant="ghost"
++                  size="icon-xs"
++                  disabled={speech.preparing || (commentTooLong && !speech.blocksSubmission)}
++                  onPointerDown={(event) => event.preventDefault()}
++                  onClick={submit}
++                />
++              }
++            >
++              <MessageSquarePlusIcon aria-hidden="true" className="size-4" />
++              <span className="sr-only">
++                {commentTooLong
++                  ? gt("Shorten comment")
++                  : gt("Save", { $context: "verb, saves the comment" })}
++              </span>
++            </TooltipTrigger>
++            <TooltipPopup side="top">
++              {commentTooLong ? gt("Shorten comment") : gt("Add quote to composer (Enter)")}
++            </TooltipPopup>
++          </Tooltip>
++          {canSendNow ? (
++            <Tooltip>
++              <TooltipTrigger
++                render={
++                  <Button
++                    variant="default"
++                    size="icon-xs"
++                    disabled={speech.preparing}
++                    onPointerDown={(event) => event.preventDefault()}
++                    onClick={submitAndSend}
++                    aria-label={gt("Send quoted reply")}
++                  />
++                }
++              >
++                <ArrowUpIcon aria-hidden="true" className="size-3.5" />
++              </TooltipTrigger>
++              <TooltipPopup side="top">{gt("Send reply")}</TooltipPopup>
++            </Tooltip>
++          ) : null}
++        </div>
++      </div>
++
+       {commentTooLong ? (
+-        <p role="status" className="pt-1 text-xs text-destructive">
++        <p role="status" className="pt-1.5 text-xs text-destructive">
+           <T>
+             Comments can contain up to{" "}
+             <Var>{ASSISTANT_CITATION_MAX_COMMENT_LENGTH.toLocaleString()}</Var> characters.
+           </T>
+         </p>
+       ) : null}
+-      <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+-        <TextFieldSpeechControls speech={speech} />
+-        {/* Wrap as a pair so the recording pill never pushes Save alone onto a new row under Cancel. */}
+-        <div className="flex gap-2">
+-          <Button
+-            variant="outline"
+-            size="xs"
+-            // Escape cancels; keep Tab from the comment on Save so Enter cannot discard a new citation.
+-            tabIndex={-1}
+-            onPointerDown={(event) => event.preventDefault()}
+-            onClick={onCancel}
+-          >
+-            <T>Cancel</T>
+-          </Button>
+-          <Button
+-            size="xs"
+-            disabled={speech.preparing || (commentTooLong && !speech.blocksSubmission)}
+-            onPointerDown={(event) => event.preventDefault()}
+-            onClick={submit}
+-          >
+-            {commentTooLong
+-              ? gt("Shorten comment")
+-              : gt("Save", { $context: "verb, saves the comment" })}
+-          </Button>
+-        </div>
+-      </div>
+     </div>
+   );
+ }
+diff --git a/apps/web/src/components/chat/AssistantSelectionToolbar.tsx b/apps/web/src/components/chat/AssistantSelectionToolbar.tsx
+index afb51240b6..b85a4a57ec 100644
+--- a/apps/web/src/components/chat/AssistantSelectionToolbar.tsx
++++ b/apps/web/src/components/chat/AssistantSelectionToolbar.tsx
+@@ -198,7 +198,9 @@ export function AssistantSelectionToolbar({
+       size="xs"
+       variant="glass"
+       disabled={tooLong}
+-      aria-label={tooLong ? gt("Selection is too long to cite") : gt("Cite selection in composer")}
++      aria-label={
++        tooLong ? gt("Selection is too long to quote") : gt("Quote selection in composer")
++      }
+       className="fixed z-50 max-w-[calc(100vw-1rem)]"
+       style={{ left: selection.position.x, top: selection.position.y }}
+       onPointerDown={(event) => event.preventDefault()}
+@@ -214,7 +216,7 @@ export function AssistantSelectionToolbar({
+       <QuoteIcon aria-hidden="true" className="size-3.5" />
+       {tooLong
+         ? gt("Shorten selection")
+-        : gt("Cite", { $context: "verb, button that quotes the selected text" })}
++        : gt("Quote", { $context: "verb, button that quotes the selected text" })}
+     </Button>,
+     document.body,
+   );
+diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
+index 5ebe6aaae1..c1078b2582 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
+@@ -1500,7 +1500,7 @@ describe("MessagesTimeline citations", () => {
+     await expect.element(screen.getByText(text)).toHaveStyle({ pointerEvents: "auto" });
+     await userEvent.tripleClick(screen.getByText(text));
+     await expect
+-      .element(page.getByRole("button", { name: "Cite selection in composer" }))
++      .element(page.getByRole("button", { name: "Quote selection in composer" }))
+       .toBeVisible();
+   });
+ 
+diff --git a/apps/web/src/components/ui/popover.tsx b/apps/web/src/components/ui/popover.tsx
+index 05baa4b626..0d59859d93 100644
+--- a/apps/web/src/components/ui/popover.tsx
++++ b/apps/web/src/components/ui/popover.tsx
+@@ -92,7 +92,7 @@ function PopoverPopup({
+       >
+         <PopoverPrimitive.Popup
+           className={cn(
+-            "relative flex h-(--popup-height,auto) w-(--popup-width,auto) origin-(--transform-origin) rounded-lg text-popover-foreground outline-none transition-[width,height,scale,opacity] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] has-data-[slot=calendar]:rounded-xl has-data-[slot=calendar]:before:rounded-[calc(var(--radius-xl)-1px)] data-ending-style:scale-98 data-starting-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0 dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
++            "relative flex h-(--popup-height,auto) w-(--popup-width,auto) origin-(--transform-origin) rounded-lg text-popover-foreground outline-none transition-[width,height,scale,opacity] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] has-data-[slot=calendar]:rounded-xl has-data-[slot=calendar]:before:rounded-[calc(var(--radius-xl)-1px)] has-data-[citation-comment-editor=true]:rounded-2xl has-data-[citation-comment-editor=true]:before:rounded-[calc(var(--radius-2xl)-1px)] data-ending-style:scale-98 data-starting-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0 dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
+             variant !== "panel" && "dropdown-glass",
+             // Without it, Chromium re-snaps text after the scale-in at fractional zoom, so hovered rows jump a pixel.
+             "will-change-[scale]",
+-- 
+2.43.0
+

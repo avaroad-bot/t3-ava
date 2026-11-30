@@ -1,0 +1,81 @@
+From 774985339fb231d639070aef565a6e51dae264d8 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:20 +0000
+Subject: [PATCH 32/33] t3-ava: solid background and sharper contrast on
+
+---
+ apps/web/src/components/chat/ComposerStatusStrip.tsx | 12 ++++++------
+ apps/web/src/components/chat/ComposerWorkingPill.tsx |  2 +-
+ 2 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/apps/web/src/components/chat/ComposerStatusStrip.tsx b/apps/web/src/components/chat/ComposerStatusStrip.tsx
+index d7b6253377..64d3b75467 100644
+--- a/apps/web/src/components/chat/ComposerStatusStrip.tsx
++++ b/apps/web/src/components/chat/ComposerStatusStrip.tsx
+@@ -59,7 +59,7 @@ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+   return (
+     <div
+       data-chat-composer-status-strip="true"
+-      className="surface-glass mt-1.5 flex min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1 px-2 text-xs text-muted-foreground"
++      className="mt-1.5 flex min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1 bg-background px-2 text-xs text-foreground/80"
+     >
+       <ComposerWorkingPill />
+       {showBranch || shortPath || contextIndicator ? (
+@@ -67,7 +67,7 @@ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+           {showBranch ? (
+             <span
+               data-composer-status-branch="true"
+-              className="max-w-36 truncate text-muted-foreground/85"
++              className="max-w-36 truncate text-foreground/80"
+             >
+               {branch}
+             </span>
+@@ -78,12 +78,12 @@ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+                 render={
+                   <span
+                     data-composer-status-cwd="true"
+-                    className="inline-flex min-w-0 max-w-52 items-center gap-1 text-muted-foreground"
++                    className="inline-flex min-w-0 max-w-52 items-center gap-1 text-foreground/80"
+                   />
+                 }
+               >
+                 <FolderIcon
+-                  className="size-3.5 shrink-0 text-muted-foreground/75"
++                  className="size-3.5 shrink-0 text-foreground/70"
+                   aria-hidden="true"
+                 />
+                 <span className="truncate">{shortPath}</span>
+@@ -94,7 +94,7 @@ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+           {contextIndicator ? (
+             <>
+               {showBranch || shortPath ? (
+-                <span aria-hidden="true" className="text-muted-foreground/50">
++                <span aria-hidden="true" className="text-muted-foreground/70">
+                   ·
+                 </span>
+               ) : null}
+@@ -107,7 +107,7 @@ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+                       onClick={onToggleContextDetails}
+                       disabled={!canToggleContext}
+                       className={cn(
+-                        "inline-flex shrink-0 items-center gap-1.5 rounded-sm px-0.5 text-muted-foreground tabular-nums transition-colors",
++                        "inline-flex shrink-0 items-center gap-1.5 rounded-sm px-0.5 text-foreground/80 tabular-nums transition-colors",
+                         canToggleContext &&
+                           "cursor-pointer hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+                       )}
+diff --git a/apps/web/src/components/chat/ComposerWorkingPill.tsx b/apps/web/src/components/chat/ComposerWorkingPill.tsx
+index 8445ad7071..a8a5e9a40f 100644
+--- a/apps/web/src/components/chat/ComposerWorkingPill.tsx
++++ b/apps/web/src/components/chat/ComposerWorkingPill.tsx
+@@ -61,7 +61,7 @@ export const ComposerWorkingPill = memo(function ComposerWorkingPill() {
+           <button
+             type="button"
+             data-composer-working-pill="true"
+-            className="mr-auto inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
++            className="mr-auto inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-1 py-0.5 text-xs text-foreground/80 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+           />
+         }
+       >
+-- 
+2.43.0
+

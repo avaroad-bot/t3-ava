@@ -1,0 +1,404 @@
+From 463d2538d26bae5f7fe76bda104d47f985f49e74 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Mon, 30 Nov 2026 17:05:20 +0000
+Subject: [PATCH 31/33] t3-ava: quiet working status dot that turns yellow when
+
+---
+ .../components/chat/ComposerStatusStrip.tsx   |   2 +
+ .../chat/ComposerWorkingPill.logic.test.ts    |  94 +++++++++++
+ .../chat/ComposerWorkingPill.logic.ts         |  98 +++++++++++
+ .../components/chat/ComposerWorkingPill.tsx   | 156 ++++++++++++++++++
+ 4 files changed, 350 insertions(+)
+ create mode 100644 apps/web/src/components/chat/ComposerWorkingPill.logic.test.ts
+ create mode 100644 apps/web/src/components/chat/ComposerWorkingPill.logic.ts
+ create mode 100644 apps/web/src/components/chat/ComposerWorkingPill.tsx
+
+diff --git a/apps/web/src/components/chat/ComposerStatusStrip.tsx b/apps/web/src/components/chat/ComposerStatusStrip.tsx
+index b8d489cc8e..d7b6253377 100644
+--- a/apps/web/src/components/chat/ComposerStatusStrip.tsx
++++ b/apps/web/src/components/chat/ComposerStatusStrip.tsx
+@@ -12,6 +12,7 @@ import {
+   type ComposerContextTone,
+ } from "./ComposerStatusStrip.logic";
+ import { ComposerUsageLimitsPopover } from "./ComposerUsageLimitsPopover";
++import { ComposerWorkingPill } from "./ComposerWorkingPill";
+ import type { PlanUsageInput } from "./ComposerUsageLimitsPopover.logic";
+ 
+ const CONTEXT_DOT_CLASS: Record<ComposerContextTone, string> = {
+@@ -60,6 +61,7 @@ export const ComposerStatusStrip = memo(function ComposerStatusStrip({
+       data-chat-composer-status-strip="true"
+       className="surface-glass mt-1.5 flex min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1 px-2 text-xs text-muted-foreground"
+     >
++      <ComposerWorkingPill />
+       {showBranch || shortPath || contextIndicator ? (
+         <div className="flex min-w-0 items-center gap-1.5">
+           {showBranch ? (
+diff --git a/apps/web/src/components/chat/ComposerWorkingPill.logic.test.ts b/apps/web/src/components/chat/ComposerWorkingPill.logic.test.ts
+new file mode 100644
+index 0000000000..f5718b2184
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerWorkingPill.logic.test.ts
+@@ -0,0 +1,94 @@
++import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import { describe, expect, it } from "vite-plus/test";
++
++import { classifyWorkingPillThreads } from "./ComposerWorkingPill.logic";
++
++function makeThread(
++  id: string,
++  overrides: Partial<EnvironmentThreadShell> = {},
++): EnvironmentThreadShell {
++  return {
++    id: ThreadId.make(id),
++    environmentId: EnvironmentId.make("env-1"),
++    projectId: ProjectId.make("proj-1"),
++    title: `Thread ${id}`,
++    modelSelection: { provider: "claudeAgent", model: "claude-opus-4-6" },
++    runtimeMode: "full-access",
++    interactionMode: "default",
++    branch: null,
++    worktreePath: null,
++    createdAt: "2026-11-28T10:00:00.000Z",
++    updatedAt: "2026-11-28T12:00:00.000Z",
++    archivedAt: null,
++    settledAt: null,
++    settledOverride: null,
++    unsettledAt: null,
++    snoozedUntil: null,
++    pinnedAt: null,
++    activeOrderKey: null,
++    lastVisitedAt: null,
++    linkedPullRequest: null,
++    pullRequests: [],
++    branchPullRequest: null,
++    issues: [],
++    lineage: { relationshipToParent: null, parentThreadId: null },
++    providerInstanceHistory: [],
++    runtime: null,
++    latestRun: null,
++    hasPendingApprovals: false,
++    hasPendingUserInput: false,
++    hasPendingGuestRequests: false,
++    hasActionableProposedPlan: false,
++    goal: null,
++    titleRegeneration: null,
++    ...overrides,
++  } as unknown as EnvironmentThreadShell;
++}
++
++describe("classifyWorkingPillThreads", () => {
++  const projects = [
++    {
++      environmentId: EnvironmentId.make("env-1"),
++      id: ProjectId.make("proj-1"),
++      title: "Primary",
++    },
++  ];
++
++  it("flags genuinely waiting and working sessions while ignoring plain unread idle chats", () => {
++    const approval = makeThread("t-approval", { hasPendingApprovals: true });
++    const unreadIdle = makeThread("t-unread", {
++      latestRun: {
++        runId: "run-1",
++        state: "completed",
++        requestedAt: "2026-11-28T11:50:00.000Z",
++        startedAt: "2026-11-28T11:50:00.000Z",
++        completedAt: "2026-11-28T12:05:00.000Z",
++      } as unknown as EnvironmentThreadShell["latestRun"],
++      lastVisitedAt: "2026-11-28T11:00:00.000Z",
++    });
++    const working = makeThread("t-working", {
++      runtime: {
++        provider: "claudeAgent",
++        status: "running",
++        createdAt: "2026-11-28T12:00:00.000Z",
++        updatedAt: "2026-11-28T12:06:00.000Z",
++      } as unknown as EnvironmentThreadShell["runtime"],
++    });
++    const archived = makeThread("t-archived", {
++      archivedAt: "2026-11-28T11:00:00.000Z",
++      hasPendingApprovals: true,
++    });
++
++    const summary = classifyWorkingPillThreads({
++      threads: [unreadIdle, working, approval, archived],
++      projects,
++      threadLastVisitedAtById: {},
++    });
++
++    expect(summary.waiting.map((entry) => [entry.threadRef.threadId, entry.reason])).toEqual([
++      ["t-approval", "approval"],
++    ]);
++    expect(summary.working.map((entry) => entry.threadRef.threadId)).toEqual(["t-working"]);
++  });
++});
+diff --git a/apps/web/src/components/chat/ComposerWorkingPill.logic.ts b/apps/web/src/components/chat/ComposerWorkingPill.logic.ts
+new file mode 100644
+index 0000000000..9ffc5b53a4
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerWorkingPill.logic.ts
+@@ -0,0 +1,98 @@
++import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
++import type { EnvironmentProject, EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import { isListedThreadLineage, type ScopedThreadRef } from "@t3tools/contracts";
++
++import { resolveSidebarRowStatus, resolveThreadLastVisitedAt } from "../Sidebar.logic";
++
++export type WorkingPillReason =
++  | "approval"
++  | "input"
++  | "request"
++  | "failed"
++  | "limited"
++  | "working";
++
++export interface WorkingPillItem {
++  readonly threadKey: string;
++  readonly threadRef: ScopedThreadRef;
++  readonly title: string;
++  readonly projectTitle: string | null;
++  readonly reason: WorkingPillReason;
++  readonly updatedAt: string;
++}
++
++export interface WorkingPillSummary {
++  readonly waiting: ReadonlyArray<WorkingPillItem>;
++  readonly working: ReadonlyArray<WorkingPillItem>;
++}
++
++const REASON_RANK: Record<WorkingPillReason, number> = {
++  approval: 0,
++  input: 1,
++  request: 2,
++  failed: 3,
++  limited: 4,
++  working: 5,
++};
++
++export function classifyWorkingPillThreads(input: {
++  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
++  readonly projects: ReadonlyArray<Pick<EnvironmentProject, "environmentId" | "id" | "title">>;
++  readonly threadLastVisitedAtById: Readonly<Record<string, string>>;
++}): WorkingPillSummary {
++  const projectTitleByKey = new Map<string, string>();
++  for (const project of input.projects) {
++    projectTitleByKey.set(`${project.environmentId}:${project.id}`, project.title);
++  }
++
++  const waiting: WorkingPillItem[] = [];
++  const working: WorkingPillItem[] = [];
++
++  for (const thread of input.threads) {
++    if (thread.archivedAt !== null || thread.settledOverride === "settled") continue;
++    if (!isListedThreadLineage(thread.lineage)) continue;
++
++    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
++    const threadKey = scopedThreadKey(threadRef);
++    const lastVisitedAt = resolveThreadLastVisitedAt(
++      thread.lastVisitedAt,
++      input.threadLastVisitedAtById[threadKey] ?? input.threadLastVisitedAtById[thread.id],
++    );
++    const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
++    const projectTitle =
++      projectTitleByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null;
++    const base = {
++      threadKey,
++      threadRef,
++      title: thread.title,
++      projectTitle,
++      updatedAt: thread.updatedAt,
++    };
++
++    if (
++      status === "approval" ||
++      status === "input" ||
++      status === "request" ||
++      status === "failed" ||
++      status === "limited"
++    ) {
++      waiting.push({ ...base, reason: status });
++      continue;
++    }
++
++    if (status === "working" || status === "preparing") {
++      working.push({ ...base, reason: "working" });
++    }
++  }
++
++  const sortEntries = (left: WorkingPillItem, right: WorkingPillItem) => {
++    const rankDiff = REASON_RANK[left.reason] - REASON_RANK[right.reason];
++    if (rankDiff !== 0) return rankDiff;
++    return right.updatedAt.localeCompare(left.updatedAt);
++  };
++
++  waiting.sort(sortEntries);
++  working.sort(sortEntries);
++
++  return { waiting, working };
++}
+diff --git a/apps/web/src/components/chat/ComposerWorkingPill.tsx b/apps/web/src/components/chat/ComposerWorkingPill.tsx
+new file mode 100644
+index 0000000000..8445ad7071
+--- /dev/null
++++ b/apps/web/src/components/chat/ComposerWorkingPill.tsx
+@@ -0,0 +1,156 @@
++import { useNavigate } from "@tanstack/react-router";
++import { useGT } from "gt-react";
++import { memo, useState } from "react";
++
++import { useProjects, useQuietThreadShells } from "../../state/entities";
++import { buildThreadRouteParams } from "../../threadRoutes";
++import { useUiStateStore } from "../../uiStateStore";
++import { cn } from "../../lib/utils";
++import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
++import {
++  classifyWorkingPillThreads,
++  type WorkingPillReason,
++} from "./ComposerWorkingPill.logic";
++
++export const ComposerWorkingPill = memo(function ComposerWorkingPill() {
++  const gt = useGT();
++  const navigate = useNavigate();
++  const threads = useQuietThreadShells();
++  const projects = useProjects();
++  const threadLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
++  const [open, setOpen] = useState(false);
++
++  const summary = classifyWorkingPillThreads({
++    threads,
++    projects,
++    threadLastVisitedAtById,
++  });
++
++  const needsYou = summary.waiting.length > 0;
++  const workingCount = summary.working.length;
++  if (!needsYou && workingCount === 0) {
++    return null;
++  }
++
++  const label =
++    workingCount > 0
++      ? gt("{count} working", { count: workingCount })
++      : gt("{count} waiting", { count: summary.waiting.length });
++
++  const reasonBadge = (reason: WorkingPillReason): { label: string; className: string } => {
++    switch (reason) {
++      case "approval":
++        return { label: gt("Approval"), className: "text-warning-foreground" };
++      case "input":
++        return { label: gt("Input"), className: "text-warning-foreground" };
++      case "request":
++        return { label: gt("Request"), className: "text-guest-foreground" };
++      case "failed":
++        return { label: gt("Failed"), className: "text-destructive-foreground" };
++      case "limited":
++        return { label: gt("Limited"), className: "text-warning-foreground" };
++      case "working":
++        return { label: gt("Working"), className: "text-muted-foreground" };
++    }
++  };
++
++  return (
++    <Popover open={open} onOpenChange={setOpen}>
++      <PopoverTrigger
++        render={
++          <button
++            type="button"
++            data-composer-working-pill="true"
++            className="mr-auto inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
++          />
++        }
++      >
++        <span
++          aria-hidden
++          className={cn(
++            "size-2 shrink-0 rounded-full",
++            needsYou ? "bg-warning" : "bg-info",
++          )}
++        />
++        <span className="tabular-nums">{label}</span>
++      </PopoverTrigger>
++      <PopoverPopup align="start" side="top" sideOffset={8} className="w-80">
++        <div className="flex max-h-72 flex-col gap-1 overflow-y-auto">
++          {summary.waiting.length > 0 ? (
++            <div className="flex flex-col gap-0.5">
++              <div className="px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
++                {gt("Waiting on you ({count})", { count: summary.waiting.length })}
++              </div>
++              {summary.waiting.map((entry) => {
++                const badge = reasonBadge(entry.reason);
++                return (
++                  <button
++                    key={entry.threadKey}
++                    type="button"
++                    onClick={() => {
++                      setOpen(false);
++                      void navigate({
++                        to: "/$environmentId/$threadId",
++                        params: buildThreadRouteParams(entry.threadRef),
++                      });
++                    }}
++                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent"
++                  >
++                    <div className="min-w-0 flex-1">
++                      <div className="truncate font-medium text-foreground">{entry.title}</div>
++                      {entry.projectTitle ? (
++                        <div className="truncate text-2xs text-muted-foreground">
++                          {entry.projectTitle}
++                        </div>
++                      ) : null}
++                    </div>
++                    <span className={cn("shrink-0 text-2xs font-medium", badge.className)}>
++                      {badge.label}
++                    </span>
++                  </button>
++                );
++              })}
++            </div>
++          ) : null}
++
++          {summary.working.length > 0 ? (
++            <div
++              className={cn(
++                "flex flex-col gap-0.5",
++                summary.waiting.length > 0 && "border-t border-border/60 pt-1",
++              )}
++            >
++              <div className="px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
++                {gt("Working ({count})", { count: summary.working.length })}
++              </div>
++              {summary.working.map((entry) => (
++                <button
++                  key={entry.threadKey}
++                  type="button"
++                  onClick={() => {
++                    setOpen(false);
++                    void navigate({
++                      to: "/$environmentId/$threadId",
++                      params: buildThreadRouteParams(entry.threadRef),
++                    });
++                  }}
++                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent"
++                >
++                  <div className="min-w-0 flex-1">
++                    <div className="truncate text-foreground/90">{entry.title}</div>
++                    {entry.projectTitle ? (
++                      <div className="truncate text-2xs text-muted-foreground">
++                        {entry.projectTitle}
++                      </div>
++                    ) : null}
++                  </div>
++                  <span className="size-1.5 shrink-0 rounded-full bg-info" aria-hidden />
++                </button>
++              ))}
++            </div>
++          ) : null}
++        </div>
++      </PopoverPopup>
++    </Popover>
++  );
++});
+-- 
+2.43.0
+

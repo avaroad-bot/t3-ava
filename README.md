@@ -94,17 +94,31 @@ Your box URL is `http://127.0.0.1:3774`.
 
 ## 2. Install & Run T3 Ava on Your Mac
 
+### Recommended — One-command Terminal install (no macOS Gatekeeper warning)
+
+Because this private build is ad-hoc signed rather than Apple-notarized, downloading the DMG in a browser triggers macOS's "could not verify" popup. Installing from Terminal via GitHub CLI (`brew install gh && gh auth login` once) downloads the release, verifies its SHA-256 checksum, installs `T3 Ava.app` into `/Applications`, and clears quarantine automatically:
+
+```bash
+gh api -H "Accept: application/vnd.github.raw" repos/avaroad-bot/t3-ava/contents/scripts/install-mac.sh | bash
+```
+
+Prefer to inspect the script first? Open [`scripts/install-mac.sh`](scripts/install-mac.sh) or clone the repo and run `./scripts/install-mac.sh`.
+
+### Alternative — Manual DMG download
+
 1. Download `T3-Ava-0.1.13-ava.7-arm64.dmg` from Releases and verify its checksum:
    ```bash
    shasum -a 256 T3-Ava-0.1.13-ava.7-arm64.dmg
    ```
 2. Open the DMG and drag **T3 Ava.app** into **Applications**.
-3. This build is ad-hoc signed (not Apple-notarized). Clear macOS quarantine once in Terminal before launching:
+3. Clear macOS quarantine once in Terminal before launching (or click **Open Anyway** in **System Settings → Privacy & Security**):
    ```bash
    xattr -cr "/Applications/T3 Ava.app"
    ```
-4. Launch **T3 Ava**. You can immediately use it on local repos on your Mac.
-5. To connect your AWS box(es), open **Settings → Connections**, add a remote environment, and paste the box URL and pairing code from `t3 pair`. Every paired server appears together in the same sidebar.
+
+### First launch & connecting your AWS box
+
+Launch **T3 Ava** from Applications. You can immediately use it on local repos on your Mac. To connect your AWS box(es), open **Settings → Connections**, add a remote environment, and paste the box URL and pairing code from `t3 pair`. Every paired server appears together in the same sidebar.
 
 ---
 

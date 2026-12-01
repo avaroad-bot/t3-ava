@@ -157,20 +157,29 @@ Open **Settings → Providers** and select the target machine (**Local device** 
 
 ## 4. Added Features & Bundled Skills
 
-### Multi-model skills (`/debate`, `/roundtable`, `/xreview`)
+### Multi-model & workflow skills (`/debate`, `/roundtable`, `/xreview`, `/handoff`)
 
-This repo includes three ready-to-use cross-model skills under [`skills/`](skills/):
+This repo includes four ready-to-use skills under [`skills/`](skills/):
 
 - **`/debate <question>`** ([`skills/debate/SKILL.md`](skills/debate/SKILL.md)) — Structured two-model debate for hard-to-reverse decisions. Seals the context and your current model's initial position with SHA-256 before consulting a model from another provider in an isolated worktree, runs cross-examination and rebuttal, and preserves both verdicts so you decide.
 - **`/roundtable <topic>`** ([`skills/roundtable/SKILL.md`](skills/roundtable/SKILL.md)) — Open multi-round discussion between several models across providers in one chat, each seeing the full transcript and replying to the others verbatim without forced consensus.
 - **`/xreview [target]`** ([`skills/xreview/SKILL.md`](skills/xreview/SKILL.md)) — Cross-model code review of uncommitted changes, a branch, or a commit range in an isolated worktree; the host model verifies every finding directly against the code before fixing or surfacing it.
+- **`/handoff`** ([`skills/handoff/SKILL.md`](skills/handoff/SKILL.md)) — Cleanly rolls a long chat into a fresh thread on the same model before the context window degrades: checks live git/job facts, writes a concise secret-free `HANDOFF.md`, launches a new thread in the same project (and worktree, if any), links it, and archives the old thread.
 
 Install them on your Mac and/or AWS box so Claude Code, Codex, and Antigravity pick them up automatically:
 
 ```bash
 mkdir -p ~/.claude/skills ~/.agents/skills
-cp -r skills/debate skills/roundtable skills/xreview ~/.claude/skills/
-cp -r skills/debate skills/roundtable skills/xreview ~/.agents/skills/
+cp -r skills/debate skills/roundtable skills/xreview skills/handoff ~/.claude/skills/
+cp -r skills/debate skills/roundtable skills/xreview skills/handoff ~/.agents/skills/
+```
+
+### Recommended agent rule — Grep first & 150-line reads
+
+If you run agents across Claude, Codex, and Gemini in T3, adding this one rule to your global `~/AGENTS.md` / `~/.claude/CLAUDE.md` keeps context windows lean and avoids burning tokens dumping entire large files:
+
+```markdown
+- **Grep first, read in ~150-line slices:** Before reading a large file, grep/search for the relevant symbol or section and read targeted ~150-line blocks rather than dumping whole files (short files under ~150 lines can be read in one shot). Never re-read rules files already loaded at startup (AGENTS.md, CLAUDE.md).
 ```
 
 ### Live progress bar (`scripts/progress`)

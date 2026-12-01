@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Save a T3 Ava / T3 Code or Claude Code chat into a Markdown / Obsidian vault as one note.
+
+  save-chat-note --t3 [THREAD_ID]          T3 chat (default: this chat, from $T3CODE_THREAD_ID)
+  save-chat-note --claude [SESSION]        Claude Code chat: session id or .jsonl path
+                                           (default: newest session for the current folder)
+  save-chat-note --citation 'T3_QUOTE_LINK' [--citation ...] [--comment TEXT] [--title TEXT]
+                                           save only quoted parts of a T3 chat as a highlight
+  save-chat-note --t3|--claude [ID] --quote-file F [--comment TEXT] [--title TEXT]
+                                           save only the text in F (pasted from the chat) as a highlight
+  options: --summary-file F   markdown for the Summary section (written by the agent)
+           --print            print the cleaned transcript and the planned note path, write nothing
+           --vault DIR        vault directory (default: $AI_MEMORY_VAULT or ~/ai-memory)
+           --title TEXT       override the chat title
+
+Sorting: <vault>/_Rules/Sorting.md maps folders to Area/Project (most specific folder wins; else Inbox).
+Re-saving the same chat updates its note in place and keeps the "My notes" section.
+Reads T3's database read-only; never writes outside the vault.
+"""
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import signal
+import sqlite3
+import sys
+import urllib.parse
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+HOME = os.path.expanduser("~")
+DEFAULT_VAULT = os.path.expanduser(os.environ.get("AI_MEMORY_VAULT") or "~/ai-memory")
+
+T3_BASES = []
+if os.environ.get("T3CODE_HOME"):
+    T3_BASES.append(os.path.expanduser(os.environ["T3CODE_HOME"]))
+for _base in (f"{HOME}/.t3-ava", f"{HOME}/.t3"):
+    if _base not in T3_BASES:
+        T3_BASES.append(_base)
+
+SECRET_PATTERNS = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "[private key removed]"),
+    (re.compile(r"\b(sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{20,})"), "[key removed]"),
+    (re.compile(r"\b(xaat-[0-9a-f\-]{20,})"), "[token removed]"),
+    (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"), "[token removed]"),
+    (re.compile(r"\b(AKIA[0-9A-Z]{16})\b"), "[key removed]"),
+    (re.compile(r"\b(phc_[A-Za-z0-9]{30,}|pk_live_[A-Za-z0-9]{10,}|sk_live_[A-Za-z0-9]{10,})"), "[key removed]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"), "[token removed]"),
+    (re.compile(r"\beyJ[A-Za-z0-9+/=_\-]{60,}"), "[token removed]"),
+    (
+        re.compile(
+            r"(?i)\b(password|passwd|api[_-]?key|secret|access[_-]?token|bearer)(\s*[:=]\s*|\s+)([\"']?)[^\s\"'`]{8,}\3"
+        ),
+        lambda m: f"{m.group(1)}{m.group(2)}[removed]",
+    ),
+]
+
+PROVIDER_LABEL = {
+    "antigravity": "Gemini",
+    "grok": "Grok",
+    "deepseek": "DeepSeek",
+    "opencode": "OpenCode",
+    "cursor": "Cursor",
+}
+
+
+def scrub(text):
+    for pat, rep in SECRET_PATTERNS:
+        text = pat.sub(rep, text)
+    return text
+
+
+def assistant_label(provider, _model):
+    p = (provider or "").lower()
+    if p.startswith("claude"):
+        return "Claude"
+    if p.startswith("codex"):
+        return "Codex"
+    return PROVIDER_LABEL.get(provider or "", "Assistant")
+
+
+def extract_link_target(raw):
+    """Unwrap Markdown [label](url) if given, otherwise return stripped string."""
+    s = raw.strip()
+    m = re.match(r"^\[[^\]]*\]\(([^)]+)\)$", s)
+    return m.group(1).strip() if m else s
+
+
+def safe_name(text, fallback="Untitled"):
+    text = re.sub(r'[\\/:*?"<>|#^\[\]]', " ", text or "")
+    text = re.sub(r"\.{2,}", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .")[:90]
+    if not text:
+        return fallback
+    return text
+
+
+def assert_inside_vault(vault, target_path):
+    vault_real = os.path.realpath(vault)
+    target_real = os.path.realpath(target_path)
+    if target_real != vault_real and not target_real.startswith(vault_real + os.sep):
+        sys.exit(f"refusing to write outside vault: {target_path}")
+
+
+def atomic_write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+def load_t3(thread_id):
+    thread_id = extract_link_target(thread_id)
+    if thread_id.startswith("t3-thread://"):
+        parts = [urllib.parse.unquote(p) for p in urllib.parse.urlparse(thread_id).path.strip("/").split("/")]
+        if len(parts) >= 2:
+            thread_id = parts[-1]
+    row, db, base = None, None, None
+    for candidate in T3_BASES:
+        db_path = f"{candidate}/userdata/statev2.sqlite"
+        if not os.path.exists(db_path):
+            continue
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        hit = conn.execute(
+            "select title, project_id, created_at, provider_instance_id, payload_json "
+            "from orchestration_v2_projection_threads where thread_id=?",
+            (thread_id,),
+        ).fetchone()
+        if hit:
+            row, db, base = hit, conn, candidate
+            break
+        conn.close()
+    if not row:
+        sys.exit(f"no T3 chat with id {thread_id}")
+    title, project_id, created, provider, payload = row
+    payload = json.loads(payload or "{}")
+    model = (payload.get("modelSelection") or {}).get("model")
+    proj = db.execute(
+        "select title, workspace_root from projection_projects where project_id=?",
+        (project_id,),
+    ).fetchone()
+    folder = proj[1] if proj else (payload.get("worktreePath") or "")
+    label = assistant_label(provider, model)
+    msgs = []
+    for role, created_at, p in db.execute(
+        "select role, created_at, payload_json from orchestration_v2_projection_messages "
+        "where thread_id=? and role in ('user','assistant') order by created_at",
+        (thread_id,),
+    ):
+        text = (json.loads(p).get("text") or "").strip()
+        if text:
+            msgs.append(("You" if role == "user" else label, created_at, text))
+    env_file = f"{base}/userdata/environment-id"
+    env = ""
+    if os.path.exists(env_file):
+        with open(env_file, encoding="utf-8") as f:
+            env = f.read().strip()
+    db.close()
+    return {
+        "id": thread_id,
+        "source": "t3",
+        "title": title,
+        "folder": folder,
+        "project_title": proj[0] if proj else "",
+        "models": [model] if model else [],
+        "started": created,
+        "link": f"t3-thread://v2/{env}/{thread_id}" if env else "",
+        "messages": msgs,
+    }
+
+
+def claude_jsonl_for(session):
+    if session and os.path.isfile(session):
+        return session
+    if session:
+        hits = glob.glob(f"{HOME}/.claude/projects/*/{session}.jsonl")
+        if not hits:
+            sys.exit(f"no Claude session {session}")
+        return hits[0]
+    slug = re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
+    files = sorted(glob.glob(f"{HOME}/.claude/projects/{slug}/*.jsonl"), key=os.path.getmtime)
+    if not files:
+        sys.exit(f"no Claude sessions for {os.getcwd()}")
+    return files[-1]
+
+
+def load_claude(session):
+    path = claude_jsonl_for(session)
+    title, cwd, models, msgs = None, None, [], []
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            t = d.get("type")
+            if t == "custom-title":
+                title = d.get("customTitle") or title
+            if t not in ("user", "assistant") or d.get("isSidechain") or d.get("isMeta"):
+                continue
+            cwd = cwd or d.get("cwd")
+            m = d.get("message") or {}
+            content = m.get("content")
+            if isinstance(content, str):
+                parts = [content]
+            else:
+                parts = [b.get("text", "") for b in (content or []) if isinstance(b, dict) and b.get("type") == "text"]
+            text = "\n\n".join(p for p in parts if p).strip()
+            if not text or text.startswith("<command-") or text.startswith("<local-command"):
+                continue
+            if t == "assistant" and m.get("model") and m["model"] not in models:
+                models.append(m["model"])
+            msgs.append(("You" if t == "user" else "Claude", d.get("timestamp", ""), text))
+    sid = os.path.basename(path)[:-6]
+    if not title:
+        first = next((x[2] for x in msgs if x[0] == "You"), "Claude chat")
+        title = re.sub(r"\s+", " ", first)[:60]
+    return {
+        "id": sid,
+        "source": "claude-app",
+        "title": title,
+        "folder": cwd or "",
+        "project_title": "",
+        "models": models,
+        "started": msgs[0][1] if msgs else "",
+        "link": "",
+        "messages": msgs,
+    }
+
+
+def load_rules(vault):
+    rules = []
+    path = os.path.join(vault, "_Rules", "Sorting.md")
+    if not os.path.exists(path):
+        return rules
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"\s*-\s*`([^`]+)`\s*(?:→|->)\s*(.+?)\s*$", line)
+            if m:
+                folder = os.path.expanduser(m.group(1)).rstrip("/") or "/"
+                area_project = m.group(2).strip().strip("`")
+                rules.append((folder, area_project))
+    return rules
+
+
+def sort_chat(folder, rules):
+    best = None
+    for rule_folder, area_project in rules:
+        if folder == rule_folder or folder.startswith(rule_folder.rstrip("/") + "/"):
+            if best is None or len(rule_folder) > len(best[0]):
+                best = (rule_folder, area_project)
+    area_project = best[1] if best else "Inbox/Unsorted"
+    area, _, project = area_project.partition("/")
+    return safe_name(area.strip(), "Inbox"), safe_name(project.strip(), "General")
+
+
+def find_existing(vault, chat_id):
+    for path in glob.glob(os.path.join(vault, "**", "*.md"), recursive=True):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                head = f.read(1500)
+        except OSError:
+            continue
+        if f"chat_id: {chat_id}\n" in head:
+            return path
+    return None
+
+
+def my_notes_of(path):
+    if not path or not os.path.exists(path):
+        return ""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    m = re.search(r"\n## My notes\n(.*?)(?=\n## Conversation\n|\Z)", text, re.S)
+    return m.group(1).strip() if m else ""
+
+
+def summary_of(path):
+    if not path or not os.path.exists(path):
+        return ""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    m = re.search(r"\n## Summary\n(.*?)(?=\n## My notes\n|\Z)", text, re.S)
+    out = m.group(1).strip() if m else ""
+    return "" if out == "_No summary yet._" else out
+
+
+def airy(text):
+    """Blank line before every list item and between paragraph lines, so notes read cleanly in Obsidian.
+    Leaves code blocks and tables alone."""
+    out, in_code = [], False
+    for line in text.splitlines():
+        stripped = line.strip()
+        fence = stripped.startswith("```")
+        prev = out[-1].strip() if out else ""
+        if fence:
+            in_code = not in_code
+            out.append(line)
+            continue
+        if (
+            not in_code
+            and stripped
+            and prev
+            and not prev.startswith("```")
+            and not stripped.startswith("|")
+            and not prev.startswith("|")
+            and not (stripped.startswith(">") and prev.startswith(">"))
+            and (
+                re.match(r"([-*+]|\d+[.)])\s", stripped)
+                or stripped.startswith("#")
+                or not re.match(r"\s", line)
+            )
+        ):
+            out.append("")
+        out.append(line)
+    return "\n".join(out)
+
+
+def fmt_time(ts):
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return ts
+
+
+def build_note(chat, area, project, summary, my_notes):
+    tags = [
+        "chat",
+        re.sub(r"[^a-z0-9]+", "-", area.lower()).strip("-"),
+        re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-"),
+    ]
+    fm = [
+        "---",
+        f'title: "{chat["title"].replace(chr(34), chr(39))}"',
+        f"chat_id: {chat['id']}",
+        f"source: {chat['source']}",
+    ]
+    if chat["link"]:
+        fm.append(f'link: "{chat["link"]}"')
+    fm += [
+        f"area: {area}",
+        f'project: "{project}"',
+        f'folder: "{chat["folder"]}"',
+        f"models: [{', '.join(chat['models'])}]",
+        f"started: {chat['started']}",
+        f"saved: {dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%MZ')}",
+        f"messages: {len(chat['messages'])}",
+        f"tags: [{', '.join(t for t in tags if t)}]",
+        "---",
+        "",
+    ]
+    body = [
+        f"# {chat['title']}",
+        "",
+        "## Summary",
+        "",
+        airy(summary.strip()) or "_No summary yet._",
+        "",
+        "## My notes",
+        "",
+        my_notes or "_Your notes here are kept when the chat is saved again._",
+        "",
+        "## Conversation",
+        "",
+    ]
+    for who, ts, text in chat["messages"]:
+        body += [f"### {who} · {fmt_time(ts)}", "", airy(scrub(text)), ""]
+    return "\n".join(fm + body)
+
+
+def update_index(vault, area, rel_note, started, project):
+    index = os.path.join(vault, area, f"{area}.md")
+    assert_inside_vault(vault, index)
+    if not os.path.exists(index):
+        text = f"# {area}\n\n<!-- chats:start -->\n<!-- chats:end -->\n"
+    else:
+        with open(index, encoding="utf-8") as f:
+            text = f.read()
+    if "<!-- chats:start -->" not in text:
+        text += "\n<!-- chats:start -->\n<!-- chats:end -->\n"
+    pre, rest = text.split("<!-- chats:start -->", 1)
+    current, post = rest.split("<!-- chats:end -->", 1)
+    link_target = rel_note[:-3]
+    lines = [l for l in current.strip().splitlines() if l.strip() and f"[[{link_target}|" not in l]
+    lines.append(f"- {started} · [[{link_target}|{os.path.basename(link_target)}]] · {project}")
+    lines.sort(reverse=True)
+    atomic_write(index, pre + "<!-- chats:start -->\n" + "\n".join(lines) + "\n<!-- chats:end -->" + post)
+
+
+def parse_citation(url):
+    """t3-citation://v1/<env>/<threadId>/<messageId>?text=...&comment=... -> (thread_id, quote, comment)."""
+    url = extract_link_target(url)
+    parsed = urllib.parse.urlparse(url.strip().strip("()<>"))
+    parts = [urllib.parse.unquote(p) for p in parsed.path.strip("/").split("/")]
+    if parsed.scheme != "t3-citation" or len(parts) < 3:
+        sys.exit(f"not a T3 quote link: {url[:80]}")
+    query = urllib.parse.parse_qs(parsed.query)
+    return parts[1], (query.get("text") or [""])[0], (query.get("comment") or [""])[0]
+
+
+def save_highlight(a, chat, area, project, quotes, comment):
+    """One note per highlight under <Area>/<Project>/Highlights/, linked to the chat's note when it exists."""
+    title = a.title or re.sub(r"\s+", " ", quotes[0])[:60]
+    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    path = os.path.join(a.vault, area, project, "Highlights", f"{today} {safe_name(title)}.md")
+    n = 2
+    while os.path.exists(path):
+        path = os.path.join(a.vault, area, project, "Highlights", f"{today} {safe_name(title)} ({n}).md")
+        n += 1
+    assert_inside_vault(a.vault, path)
+    chat_note = find_existing(a.vault, chat["id"])
+    source = (
+        f"[[{os.path.relpath(chat_note, a.vault)[:-3]}|{os.path.basename(chat_note)[:-3]}]]"
+        if chat_note
+        else f'chat "{chat["title"]}"' + (f" ({chat['link']})" if chat["link"] else "")
+    )
+    tags = [
+        "highlight",
+        re.sub(r"[^a-z0-9]+", "-", area.lower()).strip("-"),
+        re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-"),
+    ]
+    lines = [
+        "---",
+        "type: highlight",
+        f'title: "{title.replace(chr(34), chr(39))}"',
+        f"chat_id: {chat['id']}",
+    ]
+    if chat["link"]:
+        lines.append(f'link: "{chat["link"]}"')
+    lines += [
+        f"area: {area}",
+        f'project: "{project}"',
+        f"saved: {dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%MZ')}",
+        f"tags: [{', '.join(t for t in tags if t)}]",
+        "---",
+        "",
+        f"# {title}",
+        "",
+    ]
+    for q in quotes:
+        lines += ["> " + l if l else ">" for l in scrub(q.strip()).splitlines()] + [""]
+    if comment.strip():
+        lines += [f"**Note:** {scrub(comment.strip())}", ""]
+    lines += [f"From {source}.", ""]
+    atomic_write(path, "\n".join(lines))
+    rel = os.path.relpath(path, a.vault)
+    update_index(a.vault, rel.split(os.sep, 1)[0], rel, today, f"{project} · highlight")
+    print(json.dumps({"note": path, "area": area, "project": project, "highlight": True}))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    src = ap.add_mutually_exclusive_group()
+    src.add_argument("--t3", nargs="?", const="", metavar="THREAD_ID")
+    src.add_argument("--claude", nargs="?", const="", metavar="SESSION")
+    ap.add_argument("--summary-file")
+    ap.add_argument("--print", action="store_true")
+    ap.add_argument("--vault", default=DEFAULT_VAULT)
+    ap.add_argument("--title")
+    ap.add_argument(
+        "--citation",
+        action="append",
+        default=[],
+        metavar="T3_QUOTE_LINK",
+        help="save only this quoted part (repeatable); the chat is taken from the link",
+    )
+    ap.add_argument("--quote-file", help="save only the text in this file as a highlight")
+    ap.add_argument("--comment", default="", help="your note to keep with the highlight")
+    a = ap.parse_args()
+    a.vault = os.path.expanduser(a.vault)
+    if a.t3 is None and a.claude is None and not a.citation:
+        ap.error("give --t3, --claude or --citation")
+
+    quotes, comment = [], a.comment
+    for url in a.citation:
+        tid, text, cmt = parse_citation(url)
+        if a.t3 is None and a.claude is None:
+            a.t3 = tid
+        quotes.append(text)
+        comment = comment or cmt
+    if a.quote_file:
+        with open(a.quote_file, encoding="utf-8") as f:
+            quotes.append(f.read())
+
+    if a.t3 is not None:
+        tid = a.t3 or os.environ.get("T3CODE_THREAD_ID", "")
+        if not tid:
+            sys.exit("no thread id given and $T3CODE_THREAD_ID is not set")
+        chat = load_t3(tid)
+    else:
+        chat = load_claude(a.claude or None)
+
+    os.makedirs(a.vault, exist_ok=True)
+    area, project = sort_chat(chat["folder"], load_rules(a.vault))
+    if quotes:
+        quotes = [q for q in quotes if q.strip()]
+        if not quotes:
+            sys.exit("the highlight is empty")
+        save_highlight(a, chat, area, project, quotes, comment)
+        return
+    if a.title:
+        chat["title"] = a.title
+    existing = find_existing(a.vault, chat["id"])
+    name = f"{(chat['started'] or '')[:10]} {safe_name(chat['title'])}".strip() + ".md"
+    path = existing or os.path.join(a.vault, area, project, name)
+    if not existing and os.path.exists(path):
+        path = path[:-3] + f" ({chat['id'][-6:]}).md"
+    assert_inside_vault(a.vault, path)
+
+    if a.print:
+        print(f"NOTE: {path}\nAREA: {area}/{project}\nFOLDER: {chat['folder']}\nMESSAGES: {len(chat['messages'])}\n")
+        for who, ts, text in chat["messages"]:
+            print(f"### {who} · {fmt_time(ts)}\n{scrub(text)}\n")
+        return
+
+    if a.summary_file:
+        with open(a.summary_file, encoding="utf-8") as f:
+            summary = f.read()
+    else:
+        summary = summary_of(existing)
+    note = build_note(chat, area, project, summary, my_notes_of(existing))
+    atomic_write(path, note)
+    rel = os.path.relpath(path, a.vault)
+    note_area = rel.split(os.sep, 1)[0]
+    update_index(a.vault, note_area, rel, (chat["started"] or "")[:10], project)
+    print(
+        json.dumps(
+            {
+                "note": path,
+                "area": note_area,
+                "project": project,
+                "updated": bool(existing),
+                "messages": len(chat["messages"]),
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

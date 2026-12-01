@@ -1,6 +1,6 @@
 # T3 Ava
 
-A privacy-hardened build of [T3 Code](https://github.com/pingdotgg/t3code) (MIT, based on `v0.1.13`) with T3 product telemetry disabled, a reorganized collapsible sidebar, live job progress bars, expandable context breakdowns, and bundled multi-model skills (`/debate`, `/roundtable`, `/xreview`).
+A privacy-hardened build of [T3 Code](https://github.com/pingdotgg/t3code) (MIT, based on `v0.1.13`) with T3 product telemetry disabled, a reorganized collapsible sidebar, live job progress bars, expandable context breakdowns, and bundled multi-model & workflow skills (`/debate`, `/roundtable`, `/xreview`, `/handoff`, `/save-chat`).
 
 ## Downloads
 
@@ -157,21 +157,24 @@ Open **Settings → Providers** and select the target machine (**Local device** 
 
 ## 4. Added Features & Bundled Skills
 
-### Multi-model & workflow skills (`/debate`, `/roundtable`, `/xreview`, `/handoff`)
+### Multi-model & workflow skills (`/debate`, `/roundtable`, `/xreview`, `/handoff`, `/save-chat`)
 
-This repo includes four ready-to-use skills under [`skills/`](skills/):
+This repo includes five ready-to-use skills under [`skills/`](skills/):
 
 - **`/debate <question>`** ([`skills/debate/SKILL.md`](skills/debate/SKILL.md)) — Structured two-model debate for hard-to-reverse decisions. Seals the context and your current model's initial position with SHA-256 before consulting a model from another provider in an isolated worktree, runs cross-examination and rebuttal, and preserves both verdicts so you decide.
 - **`/roundtable <topic>`** ([`skills/roundtable/SKILL.md`](skills/roundtable/SKILL.md)) — Open multi-round discussion between several models across providers in one chat, each seeing the full transcript and replying to the others verbatim without forced consensus.
 - **`/xreview [target]`** ([`skills/xreview/SKILL.md`](skills/xreview/SKILL.md)) — Cross-model code review of uncommitted changes, a branch, or a commit range in an isolated worktree; the host model verifies every finding directly against the code before fixing or surfacing it.
 - **`/handoff`** ([`skills/handoff/SKILL.md`](skills/handoff/SKILL.md)) — Cleanly rolls a long chat into a fresh thread on the same model before the context window degrades: checks live git/job facts, writes a concise secret-free `HANDOFF.md`, launches a new thread in the same project (and worktree, if any), links it, and archives the old thread.
+- **`/save-chat`** ([`skills/save-chat/SKILL.md`](skills/save-chat/SKILL.md) + [`scripts/save-chat-note`](scripts/save-chat-note)) — Saves a full chat or highlighted excerpts (including T3 quote links) into any Obsidian vault or Markdown folder (`~/ai-memory` or `$AI_MEMORY_VAULT`) with a clean summary, automatic secret scrubbing, preserved `My notes`, and folder-to-area sorting rules (`_Rules/Sorting.md`). Also lets agents search your vault for past decisions.
 
-Install them on your Mac and/or AWS box so Claude Code, Codex, and Antigravity pick them up automatically:
+Install the skills and helper CLIs on your Mac and/or AWS box so Claude Code, Codex, and Antigravity pick them up automatically:
 
 ```bash
-mkdir -p ~/.claude/skills ~/.agents/skills
-cp -r skills/debate skills/roundtable skills/xreview skills/handoff ~/.claude/skills/
-cp -r skills/debate skills/roundtable skills/xreview skills/handoff ~/.agents/skills/
+mkdir -p ~/.claude/skills ~/.agents/skills ~/bin
+cp -r skills/debate skills/roundtable skills/xreview skills/handoff skills/save-chat ~/.claude/skills/
+cp -r skills/debate skills/roundtable skills/xreview skills/handoff skills/save-chat ~/.agents/skills/
+cp scripts/save-chat-note ~/bin/save-chat-note
+chmod +x ~/bin/save-chat-note
 ```
 
 ### Recommended agent rule — Grep first & 150-line reads

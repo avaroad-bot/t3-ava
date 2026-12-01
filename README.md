@@ -8,8 +8,8 @@ Grab the latest release files from the **Releases** tab on GitHub (verify checks
 
 | Artifact | Platform | Purpose |
 |---|---|---|
-| `T3-Ava-0.1.13-ava.7-arm64.dmg` | macOS (Apple Silicon M1–M4) | Desktop app for local repos and connecting to remote Linux/AWS servers in one sidebar |
-| `t3-0.1.13-ava.7-linux-x64.tar.gz` | Linux (`x86_64`, Ubuntu/Debian) | Headless server + web UI that keeps agents running 24/7 on remote boxes |
+| `T3-Ava-0.1.13-ava.9-arm64.dmg` | macOS (Apple Silicon M1–M4) | Desktop app for local repos and connecting to remote Linux/AWS servers in one sidebar |
+| `t3-0.1.13-ava.9-linux-x64.tar.gz` | Linux (`x86_64`, Ubuntu/Debian) | Headless server + web UI that keeps agents running 24/7 on remote boxes |
 
 ---
 
@@ -19,12 +19,12 @@ Running the Linux server on an AWS box lets your coding agents keep working when
 
 ### Unpack the server binary
 
-Copy `t3-0.1.13-ava.7-linux-x64.tar.gz` to your AWS box and unpack it into a versioned directory with a `current` symlink (makes upgrades a one-line swap):
+Copy `t3-0.1.13-ava.9-linux-x64.tar.gz` to your AWS box and unpack it into a versioned directory with a `current` symlink (makes upgrades a one-line swap):
 
 ```bash
 mkdir -p ~/t3-ava/runtime
-tar -xzf t3-0.1.13-ava.7-linux-x64.tar.gz -C ~/t3-ava/runtime
-ln -sfn ~/t3-ava/runtime/t3-0.1.13-ava.7-linux-x64 ~/t3-ava/runtime/current
+tar -xzf t3-0.1.13-ava.9-linux-x64.tar.gz -C ~/t3-ava/runtime
+ln -sfn ~/t3-ava/runtime/t3-0.1.13-ava.9-linux-x64 ~/t3-ava/runtime/current
 ~/t3-ava/runtime/current/t3 --version
 ```
 
@@ -106,9 +106,9 @@ Prefer to inspect the script first? Open [`scripts/install-mac.sh`](scripts/inst
 
 ### Alternative — Manual DMG download
 
-1. Download `T3-Ava-0.1.13-ava.7-arm64.dmg` from Releases and verify its checksum:
+1. Download `T3-Ava-0.1.13-ava.9-arm64.dmg` from Releases and verify its checksum:
    ```bash
-   shasum -a 256 T3-Ava-0.1.13-ava.7-arm64.dmg
+   shasum -a 256 T3-Ava-0.1.13-ava.9-arm64.dmg
    ```
 2. Open the DMG and drag **T3 Ava.app** into **Applications**.
 3. Clear macOS quarantine once in Terminal before launching (or click **Open Anyway** in **System Settings → Privacy & Security**):
@@ -198,7 +198,7 @@ progress clear my-job     # removes immediately
 
 - **Context breakdown:** The bottom status bar shows `context XX%` with a green/yellow/red dot. Click it to expand the per-category context window breakdown.
 - **Usage limits ring:** Click the circular progress ring on the far right of the status bar to view live rate limits and reset times across your configured providers.
-- **Quiet working dot:** The bottom-left dot shows how many background chats are actively working (blue) and turns yellow only when a session genuinely needs your approval, input, or attention. Click it to jump straight to that thread.
+- **Quiet working dot:** The bottom-left dot shows how many background chats are actively working (blue) and turns yellow when a session needs your approval, input, proposed plan review, or ended its reply with an unanswered question — showing a 1-line preview of the question inside the popover so you can jump straight to that thread.
 
 ### Sidebar & chat UI additions
 
@@ -228,7 +228,7 @@ T3 Ava is built for privacy-conscious local and self-hosted use:
 
 ## 6. Build, Verify & Customize from Source
 
-All 33 changes on top of upstream `pingdotgg/t3code` (`v0.1.13`) are included as individual, readable patches in [`patches/`](patches/) so you can inspect every line changed, tweak the UI or behavior, or build for another platform yourself:
+All 34 changes on top of upstream `pingdotgg/t3code` (`v0.1.13`) are included as individual, readable patches in [`patches/`](patches/) so you can inspect every line changed, tweak the UI or behavior, or build for another platform yourself:
 
 ```bash
 git clone --branch v0.1.13 --depth 1 https://github.com/pingdotgg/t3code.git src
@@ -243,11 +243,11 @@ cd src
 vp install
 # macOS Apple Silicon desktop app:
 T3CODE_SKIP_APPLE_SPEECH=1 node scripts/build-desktop-artifact.ts \
-  --platform mac --arch arm64 --target dmg --build-version 0.1.13-ava.7 --output-dir release-mac
+  --platform mac --arch arm64 --target dmg --build-version 0.1.13-ava.9 --output-dir release-mac
 # Linux x64 headless server tarball:
 vp run --filter t3 build
 node apps/server/scripts/cli.ts build-exe
-node scripts/build-cli-archive.ts --platform linux --arch x64 --version 0.1.13-ava.7 --output-dir release-cli
+node scripts/build-cli-archive.ts --platform linux --arch x64 --version 0.1.13-ava.9 --output-dir release-cli
 ```
 
 ---

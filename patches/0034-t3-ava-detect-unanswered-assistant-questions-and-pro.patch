@@ -1,0 +1,625 @@
+From 3f007b6f5cbb97be9009273a21b0c9b13beed04b Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Tue, 1 Dec 2026 01:26:44 +0000
+Subject: [PATCH] t3-ava: detect unanswered assistant questions and proposed
+ plans in working pill
+
+---
+ .../chat/ComposerWorkingPill.logic.test.ts    | 130 +++++++++++++-
+ .../chat/ComposerWorkingPill.logic.ts         | 162 +++++++++++++++++-
+ .../components/chat/ComposerWorkingPill.tsx   | 149 ++++++++++++++--
+ 3 files changed, 419 insertions(+), 22 deletions(-)
+
+diff --git a/apps/web/src/components/chat/ComposerWorkingPill.logic.test.ts b/apps/web/src/components/chat/ComposerWorkingPill.logic.test.ts
+index f5718b2184..2601f6eaac 100644
+--- a/apps/web/src/components/chat/ComposerWorkingPill.logic.test.ts
++++ b/apps/web/src/components/chat/ComposerWorkingPill.logic.test.ts
+@@ -2,7 +2,11 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+ import { describe, expect, it } from "vite-plus/test";
+ 
+-import { classifyWorkingPillThreads } from "./ComposerWorkingPill.logic";
++import {
++  classifyWorkingPillThreads,
++  extractPendingAssistantQuestion,
++  selectQuestionCheckCandidates,
++} from "./ComposerWorkingPill.logic";
+ 
+ function makeThread(
+   id: string,
+@@ -46,6 +50,35 @@ function makeThread(
+   } as unknown as EnvironmentThreadShell;
+ }
+ 
++describe("extractPendingAssistantQuestion", () => {
++  it("extracts a real question from the end of an assistant reply", () => {
++    expect(
++      extractPendingAssistantQuestion(
++        "The tests passed on the build box.\n\nWant me to deploy 0.1.13-ava.9 to both servers now?",
++      ),
++    ).toBe("Want me to deploy 0.1.13-ava.9 to both servers now?");
++  });
++
++  it("extracts short two-word decision prompts", () => {
++    expect(extractPendingAssistantQuestion("Ready for step 2.\nGo ahead?")).toBe("Go ahead?");
++  });
++
++  it("ignores question marks inside code blocks and URLs", () => {
++    expect(
++      extractPendingAssistantQuestion(
++        "Updated the link to https://example.com/search?q=1\n\n```ts\nconst x?: string = undefined;\n```\n\nAll done.",
++      ),
++    ).toBeNull();
++  });
++
++  it("ignores polite generic sign-off questions", () => {
++    expect(
++      extractPendingAssistantQuestion("Changes are pushed.\n\nAnything else I can help you with?"),
++    ).toBeNull();
++    expect(extractPendingAssistantQuestion("Done.\n\nAny other questions?")).toBeNull();
++  });
++});
++
+ describe("classifyWorkingPillThreads", () => {
+   const projects = [
+     {
+@@ -54,19 +87,41 @@ describe("classifyWorkingPillThreads", () => {
+       title: "Primary",
+     },
+   ];
++  const nowMs = Date.parse("2026-11-28T13:00:00.000Z");
+ 
+-  it("flags genuinely waiting and working sessions while ignoring plain unread idle chats", () => {
++  it("flags genuinely waiting, working, plan, and detected-question sessions while ignoring plain unread idle chats", () => {
+     const approval = makeThread("t-approval", { hasPendingApprovals: true });
+     const unreadIdle = makeThread("t-unread", {
+       latestRun: {
+         runId: "run-1",
+-        state: "completed",
++        status: "completed",
+         requestedAt: "2026-11-28T11:50:00.000Z",
+         startedAt: "2026-11-28T11:50:00.000Z",
+         completedAt: "2026-11-28T12:05:00.000Z",
+       } as unknown as EnvironmentThreadShell["latestRun"],
+       lastVisitedAt: "2026-11-28T11:00:00.000Z",
+     });
++    const unreadQuestion = makeThread("t-question", {
++      latestRun: {
++        runId: "run-2",
++        status: "completed",
++        requestedAt: "2026-11-28T12:00:00.000Z",
++        startedAt: "2026-11-28T12:00:00.000Z",
++        completedAt: "2026-11-28T12:10:00.000Z",
++      } as unknown as EnvironmentThreadShell["latestRun"],
++      lastVisitedAt: "2026-11-28T11:30:00.000Z",
++    });
++    const planReady = makeThread("t-plan", {
++      hasActionableProposedPlan: true,
++      latestRun: {
++        runId: "run-3",
++        status: "completed",
++        requestedAt: "2026-11-28T12:00:00.000Z",
++        startedAt: "2026-11-28T12:00:00.000Z",
++        completedAt: "2026-11-28T12:12:00.000Z",
++      } as unknown as EnvironmentThreadShell["latestRun"],
++      lastVisitedAt: "2026-11-28T11:30:00.000Z",
++    });
+     const working = makeThread("t-working", {
+       runtime: {
+         provider: "claudeAgent",
+@@ -80,15 +135,78 @@ describe("classifyWorkingPillThreads", () => {
+       hasPendingApprovals: true,
+     });
+ 
++    const candidates = selectQuestionCheckCandidates({
++      threads: [unreadIdle, unreadQuestion, planReady, working, approval, archived],
++      threadLastVisitedAtById: {},
++      nowMs,
++    });
++    expect(candidates.map((c) => c.threadRef.threadId)).toEqual(["t-question", "t-unread"]);
++
+     const summary = classifyWorkingPillThreads({
+-      threads: [unreadIdle, working, approval, archived],
++      threads: [unreadIdle, unreadQuestion, planReady, working, approval, archived],
+       projects,
+       threadLastVisitedAtById: {},
++      detectedQuestionsByThreadKey: {
++        "env-1:t-question": {
++          completedAt: "2026-11-28T12:10:00.000Z",
++          question: "Should I ship the update now?",
++        },
++        "env-1:t-unread": {
++          completedAt: "2026-11-28T12:05:00.000Z",
++          question: null,
++        },
++      },
++      nowMs,
+     });
+ 
+-    expect(summary.waiting.map((entry) => [entry.threadRef.threadId, entry.reason])).toEqual([
+-      ["t-approval", "approval"],
++    expect(summary.waiting.map((entry) => [entry.threadRef.threadId, entry.reason, entry.preview])).toEqual([
++      ["t-approval", "approval", undefined],
++      ["t-plan", "plan", undefined],
++      ["t-question", "question", "Should I ship the update now?"],
+     ]);
+     expect(summary.working.map((entry) => entry.threadRef.threadId)).toEqual(["t-working"]);
+   });
++
++  it("ignores questions in the currently active thread and stale completions older than 24h", () => {
++    const activeQuestion = makeThread("t-active", {
++      latestRun: {
++        runId: "run-a",
++        status: "completed",
++        requestedAt: "2026-11-28T12:00:00.000Z",
++        startedAt: "2026-11-28T12:00:00.000Z",
++        completedAt: "2026-11-28T12:10:00.000Z",
++      } as unknown as EnvironmentThreadShell["latestRun"],
++      lastVisitedAt: "2026-11-28T11:30:00.000Z",
++    });
++    const staleQuestion = makeThread("t-stale", {
++      latestRun: {
++        runId: "run-s",
++        status: "completed",
++        requestedAt: "2026-11-26T12:00:00.000Z",
++        startedAt: "2026-11-26T12:00:00.000Z",
++        completedAt: "2026-11-26T12:10:00.000Z",
++      } as unknown as EnvironmentThreadShell["latestRun"],
++      lastVisitedAt: "2026-11-26T11:00:00.000Z",
++    });
++
++    const summary = classifyWorkingPillThreads({
++      threads: [activeQuestion, staleQuestion],
++      projects,
++      threadLastVisitedAtById: {},
++      activeThreadKey: "env-1:t-active",
++      detectedQuestionsByThreadKey: {
++        "env-1:t-active": {
++          completedAt: "2026-11-28T12:10:00.000Z",
++          question: "Continue?",
++        },
++        "env-1:t-stale": {
++          completedAt: "2026-11-26T12:10:00.000Z",
++          question: "Old question?",
++        },
++      },
++      nowMs,
++    });
++
++    expect(summary.waiting).toEqual([]);
++  });
+ });
+diff --git a/apps/web/src/components/chat/ComposerWorkingPill.logic.ts b/apps/web/src/components/chat/ComposerWorkingPill.logic.ts
+index 9ffc5b53a4..2965d94340 100644
+--- a/apps/web/src/components/chat/ComposerWorkingPill.logic.ts
++++ b/apps/web/src/components/chat/ComposerWorkingPill.logic.ts
+@@ -2,12 +2,18 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
+ import type { EnvironmentProject, EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+ import { isListedThreadLineage, type ScopedThreadRef } from "@t3tools/contracts";
+ 
+-import { resolveSidebarRowStatus, resolveThreadLastVisitedAt } from "../Sidebar.logic";
++import {
++  hasUnseenCompletion,
++  resolveSidebarRowStatus,
++  resolveThreadLastVisitedAt,
++} from "../Sidebar.logic";
+ 
+ export type WorkingPillReason =
+   | "approval"
+   | "input"
+   | "request"
++  | "plan"
++  | "question"
+   | "failed"
+   | "limited"
+   | "working";
+@@ -18,6 +24,7 @@ export interface WorkingPillItem {
+   readonly title: string;
+   readonly projectTitle: string | null;
+   readonly reason: WorkingPillReason;
++  readonly preview?: string | undefined;
+   readonly updatedAt: string;
+ }
+ 
+@@ -26,20 +33,147 @@ export interface WorkingPillSummary {
+   readonly working: ReadonlyArray<WorkingPillItem>;
+ }
+ 
++export interface DetectedThreadQuestion {
++  readonly completedAt: string;
++  readonly question: string | null;
++}
++
++export interface QuestionCheckCandidate {
++  readonly threadKey: string;
++  readonly threadRef: ScopedThreadRef;
++  readonly completedAt: string;
++}
++
++const QUESTION_LOOKBACK_MS = 24 * 60 * 60 * 1000;
++const MAX_QUESTION_CANDIDATES = 12;
++const QUESTION_PREVIEW_MAX_CHARS = 96;
++
++const GENERIC_SIGNOFF_RE =
++  /^(?:is there )?(?:anything else(?: i can (?:help(?: you)? with|do for you))?|need anything else|do you (?:need|want) anything else|any(?: other)? questions|let me know if (?:you (?:need|want) anything else|anything else comes up))\??$/i;
++
+ const REASON_RANK: Record<WorkingPillReason, number> = {
+   approval: 0,
+   input: 1,
+   request: 2,
+-  failed: 3,
+-  limited: 4,
+-  working: 5,
++  plan: 3,
++  question: 4,
++  failed: 5,
++  limited: 6,
++  working: 7,
+ };
+ 
++function stripMarkdownNoise(raw: string): string {
++  return (
++    raw
++      // Remove fenced code blocks (``` or ~~~) so `?` inside code never triggers.
++      .replace(/```[\s\S]*?```/g, "\n")
++      .replace(/~~~[\s\S]*?~~~/g, "\n")
++      // Remove inline code spans.
++      .replace(/`[^`\n]+`/g, " ")
++      // Keep link label, drop URL (which may contain `?query=`).
++      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
++      // Remove bare URLs.
++      .replace(/https?:\/\/\S+/gi, " ")
++      // Strip common formatting markers.
++      .replace(/[*_~>#]/g, " ")
++  );
++}
++
++function truncatePreview(text: string): string {
++  if (text.length <= QUESTION_PREVIEW_MAX_CHARS) return text;
++  return `${text.slice(0, QUESTION_PREVIEW_MAX_CHARS - 1).trimEnd()}…`;
++}
++
++/**
++ * Extracts a short preview of an unanswered question from the end of an assistant
++ * reply, ignoring code blocks, URLs, and polite filler sign-offs.
++ */
++export function extractPendingAssistantQuestion(markdown: string | null | undefined): string | null {
++  if (!markdown || !markdown.includes("?")) return null;
++  const cleaned = stripMarkdownNoise(markdown);
++  const nonEmptyLines = cleaned
++    .split(/\r?\n/)
++    .map((line) => line.replace(/\s+/g, " ").trim())
++    .filter((line) => line.length > 0);
++  if (nonEmptyLines.length === 0) return null;
++
++  // Check only the tail (last 2 non-empty lines) so rhetorical questions early in
++  // a long report do not falsely mark a completed response as waiting.
++  const tailLines = nonEmptyLines.slice(-2);
++  for (let i = tailLines.length - 1; i >= 0; i -= 1) {
++    const line = tailLines[i]!;
++    const trimmed = line.replace(/["'”’)\]]+$/g, "").trim();
++    if (!trimmed.endsWith("?")) continue;
++
++    // Take the final sentence/clause ending at the trailing `?`.
++    const withoutFinalQ = trimmed.slice(0, -1);
++    const boundaryIdx = Math.max(
++      withoutFinalQ.lastIndexOf(". "),
++      withoutFinalQ.lastIndexOf("! "),
++      withoutFinalQ.lastIndexOf("? "),
++    );
++    const sentence = (
++      boundaryIdx >= 0 ? trimmed.slice(boundaryIdx + 2) : trimmed
++    ).trim();
++
++    if (sentence.length < 6) continue;
++    const words = sentence.split(/\s+/).filter((w) => /[A-Za-z0-9]/.test(w));
++    if (words.length < 2) continue;
++    if (GENERIC_SIGNOFF_RE.test(sentence)) continue;
++
++    return truncatePreview(sentence);
++  }
++  return null;
++}
++
++export function selectQuestionCheckCandidates(input: {
++  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
++  readonly threadLastVisitedAtById: Readonly<Record<string, string>>;
++  readonly activeThreadKey?: string | null | undefined;
++  readonly nowMs?: number | undefined;
++}): ReadonlyArray<QuestionCheckCandidate> {
++  const nowMs = input.nowMs ?? Date.now();
++  const candidates: Array<QuestionCheckCandidate & { readonly completedAtMs: number }> = [];
++
++  for (const thread of input.threads) {
++    if (thread.archivedAt !== null || thread.settledOverride === "settled") continue;
++    if (!isListedThreadLineage(thread.lineage)) continue;
++
++    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
++    const threadKey = scopedThreadKey(threadRef);
++    if (input.activeThreadKey && threadKey === input.activeThreadKey) continue;
++
++    const lastVisitedAt = resolveThreadLastVisitedAt(
++      thread.lastVisitedAt,
++      input.threadLastVisitedAtById[threadKey] ?? input.threadLastVisitedAtById[thread.id],
++    );
++    const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
++    if (status !== "ready") continue;
++    if (thread.hasActionableProposedPlan) continue;
++    if (!hasUnseenCompletion({ ...thread, lastVisitedAt })) continue;
++
++    const completedAt = thread.latestRun?.completedAt;
++    if (!completedAt) continue;
++    const completedAtMs = Date.parse(completedAt);
++    if (Number.isNaN(completedAtMs)) continue;
++    if (nowMs - completedAtMs > QUESTION_LOOKBACK_MS) continue;
++
++    candidates.push({ threadKey, threadRef, completedAt, completedAtMs });
++  }
++
++  candidates.sort((a, b) => b.completedAtMs - a.completedAtMs);
++  return candidates.slice(0, MAX_QUESTION_CANDIDATES).map(({ completedAtMs: _omit, ...c }) => c);
++}
++
+ export function classifyWorkingPillThreads(input: {
+   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+   readonly projects: ReadonlyArray<Pick<EnvironmentProject, "environmentId" | "id" | "title">>;
+   readonly threadLastVisitedAtById: Readonly<Record<string, string>>;
++  readonly activeThreadKey?: string | null | undefined;
++  readonly detectedQuestionsByThreadKey?: Readonly<Record<string, DetectedThreadQuestion>> | undefined;
++  readonly nowMs?: number | undefined;
+ }): WorkingPillSummary {
++  const nowMs = input.nowMs ?? Date.now();
+   const projectTitleByKey = new Map<string, string>();
+   for (const project of input.projects) {
+     projectTitleByKey.set(`${project.environmentId}:${project.id}`, project.title);
+@@ -82,6 +216,26 @@ export function classifyWorkingPillThreads(input: {
+ 
+     if (status === "working" || status === "preparing") {
+       working.push({ ...base, reason: "working" });
++      continue;
++    }
++
++    if (status === "ready" && (!input.activeThreadKey || threadKey !== input.activeThreadKey)) {
++      const unseen = hasUnseenCompletion({ ...thread, lastVisitedAt });
++      if (thread.hasActionableProposedPlan && (unseen || !lastVisitedAt)) {
++        waiting.push({ ...base, reason: "plan" });
++        continue;
++      }
++
++      const completedAt = thread.latestRun?.completedAt;
++      if (unseen && completedAt) {
++        const completedAtMs = Date.parse(completedAt);
++        const withinWindow =
++          !Number.isNaN(completedAtMs) && nowMs - completedAtMs <= QUESTION_LOOKBACK_MS;
++        const detected = input.detectedQuestionsByThreadKey?.[threadKey];
++        if (withinWindow && detected && detected.completedAt === completedAt && detected.question) {
++          waiting.push({ ...base, reason: "question", preview: detected.question });
++        }
++      }
+     }
+   }
+ 
+diff --git a/apps/web/src/components/chat/ComposerWorkingPill.tsx b/apps/web/src/components/chat/ComposerWorkingPill.tsx
+index a8a5e9a40f..6e800a56f1 100644
+--- a/apps/web/src/components/chat/ComposerWorkingPill.tsx
++++ b/apps/web/src/components/chat/ComposerWorkingPill.tsx
+@@ -1,29 +1,148 @@
+-import { useNavigate } from "@tanstack/react-router";
++import { useNavigate, useParams } from "@tanstack/react-router";
++import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
++import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
++import { request } from "@t3tools/client-runtime/rpc";
++import {
++  EnvironmentId,
++  ORCHESTRATION_V2_WS_METHODS,
++  type ScopedThreadRef,
++  ThreadId,
++} from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
++import { AtomRegistry } from "effect/reactivity";
+ import { useGT } from "gt-react";
+-import { memo, useState } from "react";
++import { memo, useEffect, useState } from "react";
+ 
+-import { useProjects, useQuietThreadShells } from "../../state/entities";
++import { connectionAtomRuntime } from "../../connection/runtime";
++import { cn } from "../../lib/utils";
++import { appAtomRegistry } from "../../rpc/atomRegistry";
++import { readThreadTurnItems, useProjects, useQuietThreadShells } from "../../state/entities";
+ import { buildThreadRouteParams } from "../../threadRoutes";
+ import { useUiStateStore } from "../../uiStateStore";
+-import { cn } from "../../lib/utils";
+ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+ import {
+   classifyWorkingPillThreads,
++  type DetectedThreadQuestion,
++  extractPendingAssistantQuestion,
++  selectQuestionCheckCandidates,
+   type WorkingPillReason,
+ } from "./ComposerWorkingPill.logic";
+ 
++const detectedQuestionCache = new Map<string, DetectedThreadQuestion>();
++const inFlightQuestionChecks = new Set<string>();
++
++function readLatestAssistantTextFromItems(
++  items: ReadonlyArray<{ readonly item: { readonly type: string; readonly text?: string; readonly streaming?: boolean } }>,
++): string | null {
++  for (let i = items.length - 1; i >= 0; i -= 1) {
++    const item = items[i]?.item;
++    if (item?.type === "assistant_message" && !item.streaming && typeof item.text === "string") {
++      return item.text;
++    }
++  }
++  return null;
++}
++
++async function detectQuestionForThread(ref: ScopedThreadRef): Promise<string | null> {
++  const cachedItems = readThreadTurnItems(ref);
++  if (cachedItems.length > 0) {
++    return extractPendingAssistantQuestion(readLatestAssistantTextFromItems(cachedItems));
++  }
++
++  const effect = Effect.gen(function* () {
++    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
++    return yield* registry.run(
++      ref.environmentId,
++      request(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, { threadId: ref.threadId }),
++    );
++  });
++
++  const projection = await Effect.runPromise(
++    AtomRegistry.getResult(appAtomRegistry, connectionAtomRuntime).pipe(
++      Effect.flatMap((context) => Effect.provide(effect, context)),
++    ),
++  );
++  const text = readLatestAssistantTextFromItems(projection.visibleTurnItems);
++  return extractPendingAssistantQuestion(text);
++}
++
+ export const ComposerWorkingPill = memo(function ComposerWorkingPill() {
+   const gt = useGT();
+   const navigate = useNavigate();
++  const params = useParams({ strict: false }) as {
++    readonly environmentId?: string;
++    readonly threadId?: string;
++  };
+   const threads = useQuietThreadShells();
+   const projects = useProjects();
+   const threadLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+   const [open, setOpen] = useState(false);
++  const [cacheVersion, setCacheVersion] = useState(0);
++
++  const activeThreadKey =
++    params.environmentId && params.threadId
++      ? scopedThreadKey(
++          scopeThreadRef(EnvironmentId.make(params.environmentId), ThreadId.make(params.threadId)),
++        )
++      : null;
++
++  const candidates = selectQuestionCheckCandidates({
++    threads,
++    threadLastVisitedAtById,
++    activeThreadKey,
++  });
++  const candidatesKey = candidates
++    .map((candidate) => `${candidate.threadKey}\u0000${candidate.completedAt}`)
++    .join("\u0001");
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resolves latest assistant reply once per completed unseen thread to detect plain-text questions
++  useEffect(() => {
++    let active = true;
++    for (const candidate of candidates) {
++      const existing = detectedQuestionCache.get(candidate.threadKey);
++      if (existing && existing.completedAt === candidate.completedAt) continue;
++
++      const checkKey = `${candidate.threadKey}\u0000${candidate.completedAt}`;
++      if (inFlightQuestionChecks.has(checkKey)) continue;
++      inFlightQuestionChecks.add(checkKey);
++
++      void detectQuestionForThread(candidate.threadRef)
++        .then((question) => {
++          detectedQuestionCache.set(candidate.threadKey, {
++            completedAt: candidate.completedAt,
++            question,
++          });
++          if (active) {
++            setCacheVersion((v) => v + 1);
++          }
++        })
++        .catch(() => {
++          // Ignore transient RPC failures; next shell update will retry.
++        })
++        .finally(() => {
++          inFlightQuestionChecks.delete(checkKey);
++        });
++    }
++    return () => {
++      active = false;
++    };
++  }, [candidatesKey]);
++
++  void cacheVersion;
++  const detectedQuestionsByThreadKey: Record<string, DetectedThreadQuestion> = {};
++  for (const candidate of candidates) {
++    const entry = detectedQuestionCache.get(candidate.threadKey);
++    if (entry) {
++      detectedQuestionsByThreadKey[candidate.threadKey] = entry;
++    }
++  }
+ 
+   const summary = classifyWorkingPillThreads({
+     threads,
+     projects,
+     threadLastVisitedAtById,
++    activeThreadKey,
++    detectedQuestionsByThreadKey,
+   });
+ 
+   const needsYou = summary.waiting.length > 0;
+@@ -45,6 +164,10 @@ export const ComposerWorkingPill = memo(function ComposerWorkingPill() {
+         return { label: gt("Input"), className: "text-warning-foreground" };
+       case "request":
+         return { label: gt("Request"), className: "text-guest-foreground" };
++      case "plan":
++        return { label: gt("Plan"), className: "text-warning-foreground" };
++      case "question":
++        return { label: gt("Question"), className: "text-warning-foreground" };
+       case "failed":
+         return { label: gt("Failed"), className: "text-destructive-foreground" };
+       case "limited":
+@@ -67,10 +190,7 @@ export const ComposerWorkingPill = memo(function ComposerWorkingPill() {
+       >
+         <span
+           aria-hidden
+-          className={cn(
+-            "size-2 shrink-0 rounded-full",
+-            needsYou ? "bg-warning" : "bg-info",
+-          )}
++          className={cn("size-2 shrink-0 rounded-full", needsYou ? "bg-warning" : "bg-info")}
+         />
+         <span className="tabular-nums">{label}</span>
+       </PopoverTrigger>
+@@ -94,7 +214,7 @@ export const ComposerWorkingPill = memo(function ComposerWorkingPill() {
+                         params: buildThreadRouteParams(entry.threadRef),
+                       });
+                     }}
+-                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent"
++                    className="flex w-full cursor-pointer items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent"
+                   >
+                     <div className="min-w-0 flex-1">
+                       <div className="truncate font-medium text-foreground">{entry.title}</div>
+@@ -103,8 +223,13 @@ export const ComposerWorkingPill = memo(function ComposerWorkingPill() {
+                           {entry.projectTitle}
+                         </div>
+                       ) : null}
++                      {entry.preview ? (
++                        <div className="mt-0.5 truncate text-2xs text-foreground/75">
++                          {entry.preview}
++                        </div>
++                      ) : null}
+                     </div>
+-                    <span className={cn("shrink-0 text-2xs font-medium", badge.className)}>
++                    <span className={cn("shrink-0 pt-0.5 text-2xs font-medium", badge.className)}>
+                       {badge.label}
+                     </span>
+                   </button>
+@@ -137,14 +262,14 @@ export const ComposerWorkingPill = memo(function ComposerWorkingPill() {
+                   className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent"
+                 >
+                   <div className="min-w-0 flex-1">
+-                    <div className="truncate text-foreground/90">{entry.title}</div>
++                    <div className="truncate font-medium text-foreground">{entry.title}</div>
+                     {entry.projectTitle ? (
+                       <div className="truncate text-2xs text-muted-foreground">
+                         {entry.projectTitle}
+                       </div>
+                     ) : null}
+                   </div>
+-                  <span className="size-1.5 shrink-0 rounded-full bg-info" aria-hidden />
++                  <span aria-hidden className="size-2 shrink-0 rounded-full bg-info" />
+                 </button>
+               ))}
+             </div>
+-- 
+2.43.0
+

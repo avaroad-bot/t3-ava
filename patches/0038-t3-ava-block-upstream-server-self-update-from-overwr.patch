@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Sat, 19 Dec 2026 22:10:38 +0000
+Subject: [PATCH] t3-ava: block upstream server self-update from
+ overwriting T3 Ava
+
+---
+ apps/server/src/cli/update.ts          |  8 ++++++++
+ apps/server/src/cloud/pinnedRuntime.ts | 12 ++++++++++++
+ apps/server/src/cloud/selfUpdate.ts    |  7 +++++++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/apps/server/src/cli/update.ts b/apps/server/src/cli/update.ts
+index dc798afdaa..cdc339d5f4 100644
+--- a/apps/server/src/cli/update.ts
++++ b/apps/server/src/cli/update.ts
+@@ -350,6 +350,8 @@ const belongsToBootService = Effect.fn("cli.update.belongs_to_boot_service")(fun
+   return false;
+ });
+ 
++const UPSTREAM_CLI_UPDATE_DISABLED: boolean = true;
++
+ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
+   readonly baseDir: string;
+   readonly logsDir: string;
+@@ -360,6 +362,12 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
+   readonly allowDowngrade: boolean;
+   readonly assumeYes: boolean;
+ }) {
++  if (UPSTREAM_CLI_UPDATE_DISABLED) {
++    return yield* new CliUpdateError({
++      reason:
++        "Upstream t3 updates are disabled in T3 Ava to avoid overwriting patched builds. Install a T3 Ava release instead.",
++    });
++  }
+   const fs = yield* FileSystem.FileSystem;
+   const path = yield* Path.Path;
+   const runner = yield* ProcessRunner.ProcessRunner;
+diff --git a/apps/server/src/cloud/pinnedRuntime.ts b/apps/server/src/cloud/pinnedRuntime.ts
+index 06e320bc31..cb7663909c 100644
+--- a/apps/server/src/cloud/pinnedRuntime.ts
++++ b/apps/server/src/cloud/pinnedRuntime.ts
+@@ -368,6 +368,8 @@ export const isUnpublishedRelease = (error: unknown): error is PinnedRuntimeInst
+       HttpClientError.isHttpClientError(error.cause) &&
+       error.cause.response?.status === 404));
+ 
++const UPSTREAM_PINNED_RUNTIME_DOWNLOADS_DISABLED: boolean = true;
++
+ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(function* (
+   input: PinnedRuntimeInstallInput,
+ ) {
+@@ -384,6 +386,16 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
+   );
+   const alreadyPinned =
+     entryExists && Option.isSome(sentinel) && sentinel.value.trim() === input.version;
++  if (alreadyPinned && input.requirePublishedRelease !== true) {
++    input.onProgress?.({ stage: "cached" });
++    yield* input.validate(paths);
++    return paths;
++  }
++  if (UPSTREAM_PINNED_RUNTIME_DOWNLOADS_DISABLED) {
++    return yield* new PinnedRuntimeInstallError({
++      step: "installing an upstream t3 runtime (disabled in T3 Ava; install a T3 Ava release instead)",
++    });
++  }
+   if (alreadyPinned) {
+     if (input.requirePublishedRelease === true) {
+       const platformKey = cliArchivePlatformKey(input.platform, input.arch);
+diff --git a/apps/server/src/cloud/selfUpdate.ts b/apps/server/src/cloud/selfUpdate.ts
+index 1d1263b2eb..8410b1a183 100644
+--- a/apps/server/src/cloud/selfUpdate.ts
++++ b/apps/server/src/cloud/selfUpdate.ts
+@@ -133,6 +133,8 @@ export function trackSwitchBlockReason(input: {
+     : null;
+ }
+ 
++const UPSTREAM_SELF_UPDATE_DISABLED: boolean = true;
++
+ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
+   const serverConfig = yield* ServerConfig.ServerConfig;
+   const desktopAppUpdate = yield* DesktopAppUpdate.DesktopAppUpdate;
+@@ -172,6 +174,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
+   const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
+     "cloud.server_self_update.update",
+   )(function* (input, reportProgress = () => Effect.void, onHandoffAccepted = () => Effect.void) {
++    if (UPSTREAM_SELF_UPDATE_DISABLED) {
++      return yield* failWith(
++        "Upstream server self-update is disabled in T3 Ava to avoid overwriting patched builds. Install a T3 Ava release instead.",
++      );
++    }
+     const policyRefusal = managedUpdateRefusal(
+       policy.document,
+       capability === "boot-service" ? cliReleaseChannelOf(input.targetVersion.trim()) : undefined,

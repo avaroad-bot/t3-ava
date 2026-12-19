@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Sat, 19 Dec 2026 22:11:16 +0000
+Subject: [PATCH] t3-ava: isolate t3ava protocol scheme, keychain name,
+ server home, and CLI shim
+
+---
+ apps/desktop/scripts/electron-launcher.mjs        | 2 +-
+ apps/desktop/src/app/DesktopCliShim.ts            | 4 ++--
+ apps/desktop/src/electron/ElectronProtocol.ts     | 4 ++--
+ apps/server/src/cli/browser.ts                    | 4 ++--
+ apps/server/src/httpCors.ts                       | 7 ++++++-
+ apps/server/src/os-jank.ts                        | 2 +-
+ packages/shared/src/codexAuthHandoff.ts           | 4 ++--
+ packages/shared/src/promptLinks.test.ts           | 9 +++++----
+ packages/shared/src/promptLinks.ts                | 4 ++--
+ packages/shared/src/providerAuthReturnUrl.test.ts | 7 ++++---
+ packages/shared/src/providerAuthReturnUrl.ts      | 2 +-
+ packages/shared/src/remote.test.ts                | 9 +++++----
+ packages/shared/src/remote.ts                     | 8 ++++----
+ scripts/build-desktop-artifact.ts                 | 6 +++---
+ scripts/dev-runner.ts                             | 6 +++---
+ 15 files changed, 43 insertions(+), 35 deletions(-)
+
+diff --git a/apps/desktop/scripts/electron-launcher.mjs b/apps/desktop/scripts/electron-launcher.mjs
+index e433dc498c..e6cb047b62 100644
+--- a/apps/desktop/scripts/electron-launcher.mjs
++++ b/apps/desktop/scripts/electron-launcher.mjs
+@@ -17,7 +17,7 @@ const APP_DISPLAY_NAME = isDevelopment ? "T3 Code (Dev)" : "T3 Code (Beta)";
+ const APP_BUNDLE_ID = isDevelopment
+   ? `com.t3tools.t3code.dev.${devBundleIdSuffix || "local"}`
+   : "com.t3tools.t3code";
+-const APP_PROTOCOL_SCHEMES = isDevelopment ? ["t3code-dev"] : ["t3code"];
++const APP_PROTOCOL_SCHEMES = isDevelopment ? ["t3ava-dev"] : ["t3ava"];
+ const LAUNCHER_VERSION = 20;
+ const developmentMacIconPngPath = NodePath.join(
+   repoRoot,
+diff --git a/apps/desktop/src/app/DesktopCliShim.ts b/apps/desktop/src/app/DesktopCliShim.ts
+index 0f7e605da6..7be10c76a8 100644
+--- a/apps/desktop/src/app/DesktopCliShim.ts
++++ b/apps/desktop/src/app/DesktopCliShim.ts
+@@ -10,7 +10,7 @@ import { makeComponentLogger } from "./DesktopObservability.ts";
+ // AppImage mounts change each run; the launcher must mount the image itself.
+ const { logInfo, logWarning } = makeComponentLogger("desktop-cli-shim");
+ 
+-export const MARKER = "Written by T3 Code: runs the desktop app's bundled t3 CLI.";
++export const MARKER = "Written by T3 Ava: runs the desktop app's bundled t3 CLI.";
+ 
+ const SERVER_ENTRY = "apps/server/dist/bin.mjs";
+ 
+@@ -19,7 +19,7 @@ const shellWord = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
+ const cmdText = (value: string) => value.replaceAll("%", "%%");
+ const cmdWord = (value: string) => `"${cmdText(value)}"`;
+ 
+-const MOVED = "T3 Code has moved or been removed. Open the app once to update this command.";
++const MOVED = "T3 Ava has moved or been removed. Open the app once to update this command.";
+ 
+ export type CliShimTarget =
+   | { readonly kind: "appimage"; readonly appImage: string; readonly executableName: string }
+diff --git a/apps/desktop/src/electron/ElectronProtocol.ts b/apps/desktop/src/electron/ElectronProtocol.ts
+index 43208638f1..d3f03ddf0d 100644
+--- a/apps/desktop/src/electron/ElectronProtocol.ts
++++ b/apps/desktop/src/electron/ElectronProtocol.ts
+@@ -13,8 +13,8 @@ import * as Scope from "effect/Scope";
+ import * as Electron from "electron";
+ 
+ export const DESKTOP_HOST = "app";
+-const DESKTOP_PRODUCTION_SCHEME = "t3code";
+-const DESKTOP_DEVELOPMENT_SCHEME = "t3code-dev";
++const DESKTOP_PRODUCTION_SCHEME = "t3ava";
++const DESKTOP_DEVELOPMENT_SCHEME = "t3ava-dev";
+ 
+ export function getDesktopScheme(isDevelopment: boolean): string {
+   return isDevelopment ? DESKTOP_DEVELOPMENT_SCHEME : DESKTOP_PRODUCTION_SCHEME;
+diff --git a/apps/server/src/cli/browser.ts b/apps/server/src/cli/browser.ts
+index a82b84ef82..c94cef80fb 100644
+--- a/apps/server/src/cli/browser.ts
++++ b/apps/server/src/cli/browser.ts
+@@ -39,7 +39,7 @@ const runStep = Effect.fn("browserSetup.runStep")(function* (
+   }
+ });
+ 
+-/** Under sudo, an unspecified home uses the invoking user's ~/.t3. */
++/** Under sudo, an unspecified home uses the invoking user's ~/.t3-ava. */
+ const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (explicit: Option.Option<string>) {
+   const env = yield* HostProcess.Environment;
+   const raw = Option.getOrUndefined(explicit) ?? env.T3CODE_HOME;
+@@ -52,7 +52,7 @@ const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (explicit: Opti
+     .pipe(Effect.orElseSucceed(() => ""));
+   const home = entry.trim().split(":")[5];
+   const path = yield* Path.Path;
+-  return home ? path.join(home, ".t3") : yield* resolveBaseDir(undefined);
++  return home ? path.join(home, ".t3-ava") : yield* resolveBaseDir(undefined);
+ });
+ 
+ const aptOffers = Effect.fn("browserSetup.aptOffers")(function* (name: string) {
+diff --git a/apps/server/src/httpCors.ts b/apps/server/src/httpCors.ts
+index b96e58ead9..52d86fc7b5 100644
+--- a/apps/server/src/httpCors.ts
++++ b/apps/server/src/httpCors.ts
+@@ -10,7 +10,12 @@ export const browserApiCorsAllowedHeaders = [
+   ORCHESTRATION_PROTOCOL_HEADER,
+ ] as const;
+ 
+-export const DESKTOP_RENDERER_ORIGINS = ["t3code://app", "t3code-dev://app"] as const;
++export const DESKTOP_RENDERER_ORIGINS = [
++  "t3ava://app",
++  "t3ava-dev://app",
++  "t3code://app",
++  "t3code-dev://app",
++] as const;
+ 
+ /** MCP refuses every browser Origin with 403, so the browser CORS layer must not answer for it. */
+ export const MCP_HTTP_PATH = "/mcp";
+diff --git a/apps/server/src/os-jank.ts b/apps/server/src/os-jank.ts
+index 7f8a684ae6..e170598371 100644
+--- a/apps/server/src/os-jank.ts
++++ b/apps/server/src/os-jank.ts
+@@ -276,7 +276,7 @@ export const expandHomePath = Effect.fn(function* (input: string) {
+ export const resolveBaseDir = Effect.fn(function* (raw: string | undefined) {
+   const { join, resolve } = yield* Path.Path;
+   if (!raw || raw.trim().length === 0) {
+-    return join(yield* HostProcess.HomeDirectory, ".t3");
++    return join(yield* HostProcess.HomeDirectory, ".t3-ava");
+   }
+   return resolve(yield* expandHomePath(raw.trim()));
+ });
+diff --git a/packages/shared/src/codexAuthHandoff.ts b/packages/shared/src/codexAuthHandoff.ts
+index 84e48c4205..a8990ed770 100644
+--- a/packages/shared/src/codexAuthHandoff.ts
++++ b/packages/shared/src/codexAuthHandoff.ts
+@@ -65,7 +65,7 @@ export function codexCallbackUrl(value: string, redirectUri: string, state: stri
+ }
+ 
+ export function codexAuthHandoffUrl(input: CodexAuthHandoff, development = false) {
+-  const url = new URL(`${development ? "t3code-dev" : "t3code"}://auth/codex`);
++  const url = new URL(`${development ? "t3ava-dev" : "t3ava"}://auth/codex`);
+   url.searchParams.set("request", encodeHandoff(input));
+   return url.toString();
+ }
+@@ -75,7 +75,7 @@ export function readCodexAuthHandoff(value: string, development: boolean) {
+     const url = new URL(value);
+     if (
+       value.length > 32_768 ||
+-      url.protocol !== (development ? "t3code-dev:" : "t3code:") ||
++      url.protocol !== (development ? "t3ava-dev:" : "t3ava:") ||
+       url.host !== "auth" ||
+       url.pathname !== "/codex" ||
+       url.username ||
+diff --git a/packages/shared/src/promptLinks.test.ts b/packages/shared/src/promptLinks.test.ts
+index 0f549c6974..60347d3008 100644
+--- a/packages/shared/src/promptLinks.test.ts
++++ b/packages/shared/src/promptLinks.test.ts
+@@ -116,13 +116,14 @@ describe("link round trips", () => {
+     const path = promptLinkAppPath(link);
+     expect(path).toBe("/env-1/mcp%3A1");
+     const deepLink = promptLinkDeepLink(path!);
+-    expect(deepLink).toBe("t3code://threads/env-1/mcp%3A1");
++    expect(deepLink).toBe("t3ava://threads/env-1/mcp%3A1");
+     expect(promptLinkAppPath(deepLink)).toBe(path);
+   });
+ 
+   it("maps app scheme and hosted links to in-app paths, and nothing else", () => {
+-    expect(promptLinkAppPath("t3code://new?prompt=hi")).toBe("/new?prompt=hi");
+-    expect(promptLinkAppPath("t3code-dev://threads/env-1/thread-1")).toBe("/env-1/thread-1");
++    expect(promptLinkAppPath("t3ava://new?prompt=hi")).toBe("/new?prompt=hi");
++    expect(promptLinkAppPath("t3ava-dev://threads/env-1/thread-1")).toBe("/env-1/thread-1");
++    expect(promptLinkAppPath("t3code://new?prompt=hi")).toBeNull();
+     expect(promptLinkAppPath("https://app.t3.codes/env-1/thread-1?prompt=go")).toBe(
+       "/env-1/thread-1?prompt=go",
+     );
+@@ -137,7 +138,7 @@ describe("link round trips", () => {
+     expect(promptLinkAppPath("https://app.t3.codes/threads/env-1")).toBeNull();
+     expect(promptLinkAppPath("https://app.t3.codes/settings/general")).toBeNull();
+     expect(promptLinkAppPath("https://evil.test/new?prompt=hi")).toBeNull();
+-    expect(promptLinkAppPath("t3code://app/index.html")).toBeNull();
++    expect(promptLinkAppPath("t3ava://app/index.html")).toBeNull();
+   });
+ 
+   it("maps links in browsers without URL.canParse, such as Safari before 17", () => {
+diff --git a/packages/shared/src/promptLinks.ts b/packages/shared/src/promptLinks.ts
+index 17da5ec8d9..489fccdda0 100644
+--- a/packages/shared/src/promptLinks.ts
++++ b/packages/shared/src/promptLinks.ts
+@@ -206,7 +206,7 @@ export function buildNewThreadLink(input: {
+   return url.toString();
+ }
+ 
+-const APP_SCHEME = /^t3code(?:-[a-z]+)?:$/;
++const APP_SCHEME = /^t3ava(?:-[a-z]+)?:$/;
+ const THREAD_PATH = /^\/([^/]+)\/([^/]+)\/?$/;
+ 
+ export function promptLinkAppPath(
+@@ -233,7 +233,7 @@ export function promptLinkAppPath(
+   return thread ? `/${thread[1]}/${thread[2]}${url.search}` : null;
+ }
+ 
+-export function promptLinkDeepLink(appPath: string, scheme = "t3code"): string {
++export function promptLinkDeepLink(appPath: string, scheme = "t3ava"): string {
+   const url = new URL(appPath, "https://app.invalid");
+   const host = url.pathname === "/new" ? "new" : `threads${url.pathname}`;
+   return `${scheme}://${host}${url.search}`;
+diff --git a/packages/shared/src/providerAuthReturnUrl.test.ts b/packages/shared/src/providerAuthReturnUrl.test.ts
+index 7e057496e9..49f8fca063 100644
+--- a/packages/shared/src/providerAuthReturnUrl.test.ts
++++ b/packages/shared/src/providerAuthReturnUrl.test.ts
+@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
+ import { providerAuthReturnUrl } from "./providerAuthReturnUrl.ts";
+ 
+ describe("provider auth return destinations", () => {
+-  it.each(["t3code", "t3code-dev"])(
++  it.each(["t3ava", "t3ava-dev"])(
+     "returns to %s Welcome and the selected settings instance",
+     (scheme) => {
+       expect(providerAuthReturnUrl(`${scheme}://app/welcome?code=secret#agents:machine-id`)).toBe(
+@@ -14,8 +14,9 @@ describe("provider auth return destinations", () => {
+     },
+   );
+   it.each([
+-    "t3code://attacker/welcome",
+-    "t3code://app/welcome/../evil",
++    "t3ava://attacker/welcome",
++    "t3ava://app/welcome/../evil",
++    "t3code://app/welcome",
+     "https://attacker.example/welcome",
+   ])("rejects %s", (url) => expect(providerAuthReturnUrl(url)).toBeUndefined());
+ });
+diff --git a/packages/shared/src/providerAuthReturnUrl.ts b/packages/shared/src/providerAuthReturnUrl.ts
+index 1adc969fa1..75bbf9a997 100644
+--- a/packages/shared/src/providerAuthReturnUrl.ts
++++ b/packages/shared/src/providerAuthReturnUrl.ts
+@@ -4,7 +4,7 @@ export function providerAuthReturnUrl(value: string | undefined): string | undef
+   if (!value) return undefined;
+   try {
+     const url = new URL(value);
+-    const desktop = ["t3code:", "t3code-dev:"].includes(url.protocol) && url.host === "app";
++    const desktop = ["t3ava:", "t3ava-dev:"].includes(url.protocol) && url.host === "app";
+     const web =
+       ["http:", "https:"].includes(url.protocol) &&
+       (isLoopbackHost(url.hostname) || url.origin === "https://app.t3.codes");
+diff --git a/packages/shared/src/remote.test.ts b/packages/shared/src/remote.test.ts
+index 30f30a2ad9..56c3e04889 100644
+--- a/packages/shared/src/remote.test.ts
++++ b/packages/shared/src/remote.test.ts
+@@ -147,13 +147,14 @@ describe("remote", () => {
+   it("round-trips pairing urls through app links on every channel scheme", () => {
+     const pairingUrl = "https://vps.example.com/pair#token=ABC123";
+     const appLink = buildPairingAppLink(pairingUrl);
+-    expect(appLink.startsWith("t3code://pair?")).toBe(true);
++    expect(appLink.startsWith("t3ava://pair?")).toBe(true);
+     expect(readPairingAppLink(appLink)).toBe(pairingUrl);
+-    expect(readPairingAppLink(appLink.replace("t3code:", "t3code-dev:"))).toBe(pairingUrl);
+-    expect(readPairingAppLink("t3code://pair")).toBeNull();
++    expect(readPairingAppLink(appLink.replace("t3ava:", "t3ava-dev:"))).toBe(pairingUrl);
++    expect(readPairingAppLink("t3ava://pair")).toBeNull();
++    expect(readPairingAppLink(appLink.replace("t3ava:", "t3code:"))).toBeNull();
+     expect(readPairingAppLink(appLink.replace("//pair?", "//pair/other?"))).toBeNull();
+     expect(
+-      readPairingAppLink(`t3code://threads?pairingUrl=${encodeURIComponent(pairingUrl)}`),
++      readPairingAppLink(`t3ava://threads?pairingUrl=${encodeURIComponent(pairingUrl)}`),
+     ).toBeNull();
+     expect(
+       readPairingAppLink(`https://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`),
+diff --git a/packages/shared/src/remote.ts b/packages/shared/src/remote.ts
+index 69439feddf..560180c145 100644
+--- a/packages/shared/src/remote.ts
++++ b/packages/shared/src/remote.ts
+@@ -6,7 +6,7 @@ const PAIRING_TOKEN_PARAM = "token";
+ const HOSTED_PAIRING_HOST_PARAM = "host";
+ const HOSTED_PAIRING_LABEL_PARAM = "label";
+ const PAIRING_APP_LINK_PARAM = "pairingUrl";
+-const APP_LINK_PROTOCOL = /^t3code(?:-[a-z]+)?:$/;
++const APP_LINK_PROTOCOL = /^t3ava(?:-[a-z]+)?:$/;
+ const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
+ 
+ export const readHashParams = (url: URL): URLSearchParams =>
+@@ -189,11 +189,11 @@ export const readHostedPairingRequest = (url: URL): HostedPairingRequest | null
+   };
+ };
+ 
+-/** Wraps a pairing URL in the `t3code://pair` link that desktop opens and mobile scans. */
++/** Wraps a pairing URL in the `t3ava://pair` link that desktop opens and mobile scans. */
+ export const buildPairingAppLink = (pairingUrl: string): string =>
+-  `t3code://pair?${new URLSearchParams([[PAIRING_APP_LINK_PARAM, pairingUrl]])}`;
++  `t3ava://pair?${new URLSearchParams([[PAIRING_APP_LINK_PARAM, pairingUrl]])}`;
+ 
+-/** Reads the pairing URL from a `t3code://pair` link on any app channel scheme. */
++/** Reads the pairing URL from a `t3ava://pair` link on any app channel scheme. */
+ export const readPairingAppLink = (value: string): string | null => {
+   const url = parseUrl(value);
+   if (!url) return null;
+diff --git a/scripts/build-desktop-artifact.ts b/scripts/build-desktop-artifact.ts
+index c01c3d3d2a..9813f1947f 100644
+--- a/scripts/build-desktop-artifact.ts
++++ b/scripts/build-desktop-artifact.ts
+@@ -2970,8 +2970,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
+       maintainer: "T3 Tools <hello@t3.codes>",
+       protocols: [
+         {
+-          name: "T3 Code",
+-          schemes: ["t3code", "t3code-dev"],
++          name: "T3 Ava",
++          schemes: ["t3ava", "t3ava-dev"],
+         },
+       ],
+       desktop: {
+@@ -3968,7 +3968,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
+       ? path.join(stageAppDir, WINDOWS_SERVER_RESOURCE_SOURCE_DIR, WINDOWS_SERVER_ASAR_RESOURCE)
+       : undefined;
+   const stagePackageJson: StagePackageJson = {
+-    name: "t3code",
++    name: "t3ava",
+     version: appVersion,
+     buildVersion: appVersion,
+     t3codeCommitHash: commitHash,
+diff --git a/scripts/dev-runner.ts b/scripts/dev-runner.ts
+index 64828055b3..34bd146b13 100644
+--- a/scripts/dev-runner.ts
++++ b/scripts/dev-runner.ts
+@@ -69,7 +69,7 @@ function sharedBackendTargetHost(host: string | undefined): string {
+ }
+ 
+ export const DEFAULT_T3_HOME = Effect.map(Effect.service(Path.Path), (path) =>
+-  path.join(NodeOS.homedir(), ".t3"),
++  path.join(NodeOS.homedir(), ".t3-ava"),
+ );
+ 
+ const MODE_ARGS = {
+@@ -333,7 +333,7 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
+   const path = yield* Path.Path;
+   // The server stores an explicit home's state in userdata, which for ~/.t3 is the live
+   // install. Left implicit, dev state goes to ~/.t3/dev.
+-  const isLiveHome = resolvedBaseDir === path.join(yield* HostProcess.HomeDirectory, ".t3");
++  const isLiveHome = resolvedBaseDir === path.join(yield* HostProcess.HomeDirectory, ".t3-ava");
+   if (configuredBaseDir !== undefined && !isLiveHome) {
+     output.T3CODE_HOME = resolvedBaseDir;
+   } else {
+@@ -648,7 +648,7 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
+         );
+       }
+     }
+-    const source = path.join(yield* HostProcess.HomeDirectory, ".t3", "userdata", "statev2.sqlite");
++    const source = path.join(yield* HostProcess.HomeDirectory, ".t3-ava", "userdata", "statev2.sqlite");
+     // A V1 state.sqlite counts as data too: the server imports it only while
+     // statev2.sqlite is missing, so seeding would hide it.
+     if (

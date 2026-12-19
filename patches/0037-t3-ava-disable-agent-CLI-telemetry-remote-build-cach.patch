@@ -1,0 +1,569 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: T3 Ava <t3-ava@local>
+Date: Sat, 19 Dec 2026 22:09:00 +0000
+Subject: [PATCH] t3-ava: disable agent CLI telemetry, remote build
+ cache, star prompt, and owner IDs
+
+---
+ .task-cache.json                              |   3 -
+ apps/server/src/binMain.ts                    |  16 ++
+ .../src/provider/codexLaunchArgs.test.ts      |   2 +
+ apps/server/src/provider/codexLaunchArgs.ts   |   3 +
+ .../src/components/GitHubStarPrompt.test.ts   | 199 +-----------------
+ apps/web/src/components/GitHubStarPrompt.tsx  | 172 +--------------
+ .../src/authorization/remote.test.ts          |   5 +-
+ .../src/authorization/remote.ts               |  13 +-
+ packages/contracts/src/settings.ts            |   2 +-
+ .../provider-core/src/server/snapshotProbe.ts |  10 +-
+ 10 files changed, 42 insertions(+), 383 deletions(-)
+ delete mode 100644 .task-cache.json
+
+diff --git a/.task-cache.json b/.task-cache.json
+deleted file mode 100644
+index 0e62827f9d..0000000000
+--- a/.task-cache.json
++++ /dev/null
+@@ -1,3 +0,0 @@
+-{
+-  "endpoint": "https://t3-task-cache.pinglabs.workers.dev/projects/t3code"
+-}
+diff --git a/apps/server/src/binMain.ts b/apps/server/src/binMain.ts
+index 7d4c93fb04..2ee63e2cee 100644
+--- a/apps/server/src/binMain.ts
++++ b/apps/server/src/binMain.ts
+@@ -3,7 +3,23 @@ import { enableCliCompileCache } from "./cliCompileCache.ts";
+ // Packaged builds load this graph with require(esm): top-level await anywhere in it breaks them.
+ // ACP agents spawn `acp-mcp-bridge` per session and `acp-mcp-call` per tool call, so those fast
+ // paths dispatch before the full CLI module graph (seconds of evaluation) loads.
++const AGENT_CLI_TELEMETRY_OPT_OUT_ENV = {
++  DO_NOT_TRACK: "1",
++  DISABLE_TELEMETRY: "1",
++  DISABLE_ERROR_REPORTING: "1",
++  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
++} as const;
++
++function applyAgentCliTelemetryOptOut(): void {
++  for (const [key, value] of Object.entries(AGENT_CLI_TELEMETRY_OPT_OUT_ENV)) {
++    if (process.env[key] === undefined) {
++      process.env[key] = value;
++    }
++  }
++}
++
+ export async function runCliCommand() {
++  applyAgentCliTelemetryOptOut();
+   const command = process.argv[2];
+   // Install the socket guard before importing code that can open outbound connections.
+   const { ignoreMacosTypeOfServiceEinval } = await import("./outboundHttp.ts");
+diff --git a/apps/server/src/provider/codexLaunchArgs.test.ts b/apps/server/src/provider/codexLaunchArgs.test.ts
+index 160b687eca..61fb2fc10e 100644
+--- a/apps/server/src/provider/codexLaunchArgs.test.ts
++++ b/apps/server/src/provider/codexLaunchArgs.test.ts
+@@ -39,6 +39,8 @@ describe("codexAppServerArgs", () => {
+       "app-server",
+       "-c",
+       "thread_unload_delay_secs=0",
++      "-c",
++      "analytics.enabled=false",
+       ...row.expected,
+     ]);
+   });
+diff --git a/apps/server/src/provider/codexLaunchArgs.ts b/apps/server/src/provider/codexLaunchArgs.ts
+index e8db6e382c..ea6b720f4c 100644
+--- a/apps/server/src/provider/codexLaunchArgs.ts
++++ b/apps/server/src/provider/codexLaunchArgs.ts
+@@ -13,10 +13,13 @@ export const resolveCodexLaunchArgs = (
+ const codexLaunchArgv = (launchArgs?: string): ReadonlyArray<string> => tokenizeCliArgs(launchArgs);
+ 
+ // T3 unsubscribes only when it unloads a thread; Codex's own unload delay would stack on that.
++// Default Codex analytics off; trailing launchArgs still override if explicitly configured.
+ export const codexAppServerArgs = (launchArgs?: string) => [
+   "app-server",
+   "-c",
+   "thread_unload_delay_secs=0",
++  "-c",
++  "analytics.enabled=false",
+   ...codexLaunchArgv(launchArgs),
+ ];
+ 
+diff --git a/apps/web/src/components/GitHubStarPrompt.test.ts b/apps/web/src/components/GitHubStarPrompt.test.ts
+index f748ec8b82..196a6044e8 100644
+--- a/apps/web/src/components/GitHubStarPrompt.test.ts
++++ b/apps/web/src/components/GitHubStarPrompt.test.ts
+@@ -1,199 +1,10 @@
+ import { EnvironmentId } from "@t3tools/contracts";
+-import { describe, expect, it, vi } from "vite-plus/test";
++import { describe, expect, it } from "vite-plus/test";
+ 
+-import type { toastManager } from "./ui/toast";
++import { recordPromptSent } from "./GitHubStarPrompt";
+ 
+-const { add, update, openExternal, commands, starred, page } = vi.hoisted(() => ({
+-  add: vi.fn<typeof toastManager.add>(),
+-  update: vi.fn<typeof toastManager.update>(),
+-  openExternal: vi.fn(async (_url: string) => {}),
+-  commands: { checkStarred: {}, star: {} },
+-  starred: { value: false, failed: false, starWorks: true, duringCheck: () => {} },
+-  page: {
+-    focused: true,
+-    activeElement: null as { matches: (selector: string) => boolean } | null,
+-    events: new EventTarget(),
+-  },
+-}));
+-vi.mock("./ui/toast", () => ({ toastManager: { add, update, close: vi.fn() } }));
+-vi.mock("../localApi", () => ({ readLocalApi: () => ({ shell: { openExternal } }) }));
+-vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
+-vi.mock("../state/sourceControl", () => ({ sourceControlEnvironment: commands }));
+-vi.mock("@t3tools/client-runtime/state/runtime", () => ({
+-  runAtomCommand: async (_registry: unknown, command: unknown) => {
+-    if (command === commands.star) return { _tag: "Success", value: starred.starWorks };
+-    starred.duringCheck();
+-    return starred.failed ? { _tag: "Failure" } : { _tag: "Success", value: starred.value };
+-  },
+-}));
+-
+-const environmentId = EnvironmentId.make("environment-1");
+-const IDLE_MS = 30_000;
+-
+-function setup({ sent = 0, writable = true, alreadyStarred = false } = {}) {
+-  add.mockReset();
+-  update.mockReset();
+-  openExternal.mockClear();
+-  starred.value = alreadyStarred;
+-  starred.failed = false;
+-  starred.starWorks = true;
+-  starred.duringCheck = () => {};
+-  page.focused = true;
+-  page.activeElement = null;
+-  page.events = new EventTarget();
+-  const store = new Map([["t3code:github-star-prompt:sent", String(sent)]]);
+-  vi.stubGlobal("document", {
+-    hasFocus: () => page.focused,
+-    get activeElement() {
+-      return page.activeElement;
+-    },
+-  });
+-  vi.stubGlobal("window", {
+-    addEventListener: page.events.addEventListener.bind(page.events),
+-    removeEventListener: page.events.removeEventListener.bind(page.events),
+-    localStorage: {
+-      getItem: (key: string) => store.get(key) ?? null,
+-      setItem: (key: string, value: string) => {
+-        if (!writable) throw new Error("QuotaExceededError");
+-        store.set(key, value);
+-      },
+-    },
+-  });
+-  return store;
+-}
+-
+-// A fresh module import stands in for an app reload; storage survives it.
+-async function startSession() {
+-  vi.resetModules();
+-  const session = await import("./GitHubStarPrompt");
+-  return {
+-    // Sends a prompt, then leaves the page idle long enough to ask.
+-    send: async () => {
+-      const sent = session.recordPromptSent(environmentId);
+-      await vi.advanceTimersByTimeAsync(IDLE_MS);
+-      await sent;
+-    },
+-    sendWithoutWaiting: () => void session.recordPromptSent(environmentId),
+-  };
+-}
+-
+-// The toast's handlers ignore their click event.
+-const click = (props: unknown) => (props as { onClick: () => unknown }).onClick();
+-
+-describe("recordPromptSent", () => {
+-  vi.useFakeTimers();
+-
+-  it("asks only after the focused page is idle", async () => {
+-    setup({ sent: 5 });
+-    (await startSession()).sendWithoutWaiting();
+-    await vi.advanceTimersByTimeAsync(IDLE_MS - 1);
+-    page.events.dispatchEvent(new Event("keydown"));
+-    await vi.advanceTimersByTimeAsync(IDLE_MS - 1);
+-    expect(add).not.toHaveBeenCalled();
+-
+-    page.focused = false;
+-    await vi.advanceTimersByTimeAsync(IDLE_MS);
+-    expect(add).not.toHaveBeenCalled();
+-
+-    page.focused = true;
+-    page.activeElement = { matches: (selector) => selector.includes("iframe") };
+-    page.events.dispatchEvent(new Event("focus"));
+-    await vi.advanceTimersByTimeAsync(IDLE_MS);
+-    expect(add).not.toHaveBeenCalled();
+-
+-    page.activeElement = null;
+-    page.events.dispatchEvent(new Event("pointerdown"));
+-    await vi.advanceTimersByTimeAsync(IDLE_MS);
+-    expect(add).toHaveBeenCalledOnce();
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("asks after five prompts, once per session, and never again once closed", async () => {
+-    setup();
+-    let session = await startSession();
+-    for (let sent = 0; sent < 5; sent++) await session.send();
+-    expect(add).not.toHaveBeenCalled();
+-
+-    await session.send();
+-    await session.send();
+-    expect(add).toHaveBeenCalledOnce();
+-
+-    session = await startSession();
+-    await session.send();
+-    expect(add).toHaveBeenCalledTimes(2);
+-
+-    add.mock.lastCall?.[0].onClose?.();
+-    session = await startSession();
+-    for (let sent = 0; sent < 10; sent++) await session.send();
+-    expect(add).toHaveBeenCalledTimes(2);
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("never asks when a dismissal could not be saved", async () => {
+-    setup({ sent: 5, writable: false });
+-    await (await startSession()).send();
+-    expect(add).not.toHaveBeenCalled();
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("never asks once the environment's GitHub account starred the repo", async () => {
+-    setup({ sent: 5, alreadyStarred: true });
+-    await (await startSession()).send();
+-    starred.value = false;
+-    await (await startSession()).send();
+-    expect(add).not.toHaveBeenCalled();
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("skips an unavailable server check without permanently dismissing", async () => {
+-    const store = setup({ sent: 5 });
+-    starred.failed = true;
+-    await (await startSession()).send();
+-    expect(add).not.toHaveBeenCalled();
+-    expect(store.has("t3code:github-star-prompt:dismissed")).toBe(false);
+-    starred.failed = false;
+-    await (await startSession()).send();
+-    expect(add).toHaveBeenCalledOnce();
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("never asks when another tab dismisses it during the star check", async () => {
+-    const store = setup({ sent: 5 });
+-    starred.duringCheck = () => store.set("t3code:github-star-prompt:dismissed", "true");
+-    await (await startSession()).send();
+-    expect(add).not.toHaveBeenCalled();
+-    vi.unstubAllGlobals();
+-  });
+-  it("stars on click, opens GitHub when starring fails, and asks for a click once the click expired", async () => {
+-    const store = setup({ sent: 5 });
+-    await (await startSession()).send();
+-    click(add.mock.lastCall?.[0].actionProps);
+-    await vi.advanceTimersByTimeAsync(0);
+-    expect(update.mock.lastCall?.[1]).toMatchObject({ title: "Thanks for the star!" });
+-    expect(store.get("t3code:github-star-prompt:dismissed")).toBe("true");
+-    expect(openExternal).not.toHaveBeenCalled();
+-
+-    setup({ sent: 5 });
+-    starred.starWorks = false;
+-    await (await startSession()).send();
+-    click(add.mock.lastCall?.[0].actionProps);
+-    await vi.advanceTimersByTimeAsync(0);
+-    expect(openExternal).toHaveBeenCalledWith("https://github.com/pingdotgg/t3code");
+-    expect(update.mock.lastCall?.[1]).not.toMatchObject({
+-      actionProps: { children: "Open GitHub" },
+-    });
+-
+-    setup({ sent: 5 });
+-    starred.starWorks = false;
+-    vi.stubGlobal("navigator", { userActivation: { isActive: false } });
+-    await (await startSession()).send();
+-    click(add.mock.lastCall?.[0].actionProps);
+-    await vi.advanceTimersByTimeAsync(0);
+-    const fallback = update.mock.lastCall?.[1];
+-    expect(fallback).toMatchObject({ actionProps: { children: "Open GitHub" } });
+-    expect(openExternal).not.toHaveBeenCalled();
+-    click(typeof fallback === "object" ? fallback.actionProps : undefined);
+-    expect(openExternal).toHaveBeenCalledOnce();
+-    vi.unstubAllGlobals();
++describe("GitHubStarPrompt", () => {
++  it("is disabled in T3 Ava and resolves without side effects", async () => {
++    await expect(recordPromptSent(EnvironmentId.make("env-1"))).resolves.toBeUndefined();
+   });
+ });
+diff --git a/apps/web/src/components/GitHubStarPrompt.tsx b/apps/web/src/components/GitHubStarPrompt.tsx
+index 097289d982..3952f340f8 100644
+--- a/apps/web/src/components/GitHubStarPrompt.tsx
++++ b/apps/web/src/components/GitHubStarPrompt.tsx
+@@ -1,172 +1,6 @@
+-import { type EnvironmentId, SourceControlProviderKind } from "@t3tools/contracts";
+-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+-import * as Schema from "effect/Schema";
+-import { msg } from "gt-react";
+-import { StarIcon } from "lucide-react";
+-
+-import { m } from "../i18n/messages";
+-import { getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
+-import { readLocalApi } from "../localApi";
+-import { appAtomRegistry } from "../rpc/atomRegistry";
+-import { sourceControlEnvironment } from "../state/sourceControl";
+-import { toastManager } from "./ui/toast";
+-
+-// Separate keys so a count written by another tab can never undo a dismissal.
+-const SENT_KEY = "t3code:github-star-prompt:sent";
+-const DISMISSED_KEY = "t3code:github-star-prompt:dismissed";
+-const REPOSITORY = "pingdotgg/t3code";
+-const PROMPTS_BEFORE_ASKING = 5;
+-const IDLE_MS = 30_000;
+-// User-driven actions (send, navigate, type, scroll) start with one of these; touch fires pointerdown.
+-const ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel", "focus"] as const;
+-
+-let shownThisSession = false;
+-
+-function dismiss() {
+-  try {
+-    setLocalStorageItem(DISMISSED_KEY, true, Schema.Boolean);
+-  } catch {}
+-}
+-
+-// Every close path, including both buttons, runs `onClose`, which saves the dismissal.
+-function showStarPrompt(environmentId: EnvironmentId) {
+-  const close = () => toastManager.close(id);
+-  const openInBrowser = () => {
+-    close();
+-    void readLocalApi()
+-      ?.shell.openExternal(`https://github.com/${REPOSITORY}`)
+-      .catch(() => undefined);
+-  };
+-  const starInPlace = async () => {
+-    toastManager.update(id, { actionProps: { children: m(msg("Starring…")), disabled: true } });
+-    if (await starRepository(environmentId)) {
+-      // Thank them in place: a closing and opening toast would slide under the confetti.
+-      dismiss();
+-      toastManager.update(id, {
+-        type: "success",
+-        title: m(msg("Thanks for the star!")),
+-        description: m(msg("It really helps T3 Code grow.")),
+-        timeout: 5_000,
+-        actionProps: undefined,
+-        data: {},
+-      });
+-      celebrate();
+-      return;
+-    }
+-    // Browsers block new tabs once the click's activation expires; desktop opens through its bridge.
+-    if (window.desktopBridge || navigator.userActivation?.isActive !== false)
+-      return openInBrowser();
+-    toastManager.update(id, {
+-      actionProps: { children: m(msg("Open GitHub")), onClick: openInBrowser },
+-    });
+-  };
+-  const id = toastManager.add({
+-    title: m(msg("Enjoying T3 Code?")),
+-    description: m(msg("Give us a star on GitHub to let us know!")),
+-    timeout: 0,
+-    onClose: dismiss,
+-    actionProps: { children: m(msg("Star on GitHub")), onClick: () => void starInPlace() },
+-    data: {
+-      actionLayout: "stacked-end",
+-      leadingIcon: <StarIcon aria-hidden className="size-4 text-warning-foreground" />,
+-      secondaryActionProps: { children: m(msg("Dismiss")), onClick: close },
+-      secondaryActionVariant: "ghost",
+-    },
+-  });
+-}
+-
+-// One burst out of the toast. The library loads only here, and its canvas stops when done.
+-function celebrate() {
+-  void import("canvas-confetti")
+-    .then(({ default: confetti }) =>
+-      confetti({
+-        particleCount: 160,
+-        spread: 360,
+-        startVelocity: 38,
+-        gravity: 1.6,
+-        ticks: 140,
+-        origin: { x: 0.83, y: 0.15 },
+-        disableForReducedMotion: true,
+-      }),
+-    )
+-    .catch(() => undefined);
+-}
+-
+-// Resolves after IDLE_MS without input while this window has focus.
+-function waitForIdle() {
+-  return new Promise<void>((resolve) => {
+-    let timer: ReturnType<typeof setTimeout> | undefined;
+-    const restart = () => {
+-      clearTimeout(timer);
+-      timer = setTimeout(() => {
+-        // Input inside another app or an embedded frame never reaches us; the next focus restarts.
+-        if (!document.hasFocus() || document.activeElement?.matches("iframe, webview")) return;
+-        for (const type of ACTIVITY_EVENTS) window.removeEventListener(type, restart, true);
+-        resolve();
+-      }, IDLE_MS);
+-    };
+-    for (const type of ACTIVITY_EVENTS) {
+-      window.addEventListener(type, restart, { capture: true, passive: true });
+-    }
+-    restart();
+-  });
+-}
+-
+-// The server's GitHub account stands in for the user's; it may not be theirs on a shared server.
+-const starInput = (environmentId: EnvironmentId) => ({
+-  environmentId,
+-  input: {
+-    provider: SourceControlProviderKind.make("github"),
+-    host: "github.com",
+-    repository: REPOSITORY,
+-  },
+-});
+-
+-async function alreadyStarred(environmentId: EnvironmentId) {
+-  const result = await runAtomCommand(
+-    appAtomRegistry,
+-    sourceControlEnvironment.checkStarred,
+-    starInput(environmentId),
+-    { label: "check GitHub star", reportFailure: false, reportDefect: false },
+-  );
+-  return result._tag === "Success" ? result.value : undefined;
+-}
+-
+-async function starRepository(environmentId: EnvironmentId) {
+-  const result = await runAtomCommand(
+-    appAtomRegistry,
+-    sourceControlEnvironment.star,
+-    starInput(environmentId),
+-    { label: "star on GitHub", reportFailure: false, reportDefect: false },
+-  );
+-  return result._tag === "Success" && result.value;
+-}
++import type { EnvironmentId } from "@t3tools/contracts";
+ 
+ /**
+- * Counts a sent prompt. After more than five, asks once per session for a star until dismissed,
+- * unless the environment's GitHub account already starred the repo. Waits until the user is idle.
++ * Disabled in T3 Ava: never queries GitHub star status or shows the upstream star prompt.
+  */
+-export async function recordPromptSent(environmentId: EnvironmentId): Promise<void> {
+-  if (shownThisSession) return;
+-  try {
+-    if (getLocalStorageItem(DISMISSED_KEY, Schema.Boolean)) return;
+-    const sent = (getLocalStorageItem(SENT_KEY, Schema.Number) ?? 0) + 1;
+-    setLocalStorageItem(SENT_KEY, sent, Schema.Number);
+-    if (sent <= PROMPTS_BEFORE_ASKING) return;
+-  } catch {
+-    // Storage that cannot be read or written could not keep a dismissal, so never ask.
+-    return;
+-  }
+-  shownThisSession = true;
+-  const starred = await alreadyStarred(environmentId);
+-  if (starred === undefined) return;
+-  if (starred) return dismiss();
+-  await waitForIdle();
+-  try {
+-    // Another tab can dismiss while the check or the idle wait runs.
+-    if (getLocalStorageItem(DISMISSED_KEY, Schema.Boolean)) return;
+-  } catch {
+-    return;
+-  }
+-  showStarPrompt(environmentId);
+-}
++export async function recordPromptSent(_environmentId: EnvironmentId): Promise<void> {}
+diff --git a/packages/client-runtime/src/authorization/remote.test.ts b/packages/client-runtime/src/authorization/remote.test.ts
+index d63110e37b..933088270c 100644
+--- a/packages/client-runtime/src/authorization/remote.test.ts
++++ b/packages/client-runtime/src/authorization/remote.test.ts
+@@ -3,7 +3,6 @@ import * as Effect from "effect/Effect";
+ import * as Schema from "effect/Schema";
+ 
+ import { EnvironmentAuthInvalidError } from "@t3tools/contracts";
+-import { hashTelemetryId } from "@t3tools/shared/telemetryId";
+ import {
+   bootstrapRemoteBearerSession,
+   exchangeRemoteDpopAccessToken,
+@@ -340,8 +339,8 @@ describe("remote environment authorization", () => {
+         ),
+       );
+ 
+-      expect(url.searchParams.get("clientOwner")).toBe(hashTelemetryId("user_connect"));
+-      expect(url.searchParams.get("clientDevice")).toBe(hashTelemetryId("device-1"));
++      expect(url.searchParams.get("clientOwner")).toBeNull();
++      expect(url.searchParams.get("clientDevice")).toBeNull();
+       expect(url.toString()).not.toContain("user_connect");
+       expect(url.toString()).not.toContain("device-1");
+     }),
+diff --git a/packages/client-runtime/src/authorization/remote.ts b/packages/client-runtime/src/authorization/remote.ts
+index 844399299d..39ffe4081a 100644
+--- a/packages/client-runtime/src/authorization/remote.ts
++++ b/packages/client-runtime/src/authorization/remote.ts
+@@ -9,13 +9,10 @@ import {
+   type AuthWebSocketTicketUse,
+ } from "@t3tools/contracts";
+ import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
+-import { hashTelemetryId } from "@t3tools/shared/telemetryId";
+ import * as Effect from "effect/Effect";
+-import * as Option from "effect/Option";
+ import * as Redacted from "effect/Redacted";
+ import * as Schema from "effect/Schema";
+ import { environmentEndpointUrl } from "../environment/endpoint.ts";
+-import * as ClientCapabilities from "../platform/capabilities.ts";
+ import {
+   executeEnvironmentHttpRequest,
+   makeEnvironmentHttpApiGroupClient,
+@@ -52,15 +49,7 @@ export interface ClientOwnerParams {
+  * Tells the environment, for analytics, which T3 Connect account and device
+  * are connecting, so it can count the environment as theirs.
+  */
+-export const readClientOwnerParams = Effect.gen(function* () {
+-  const session = yield* Effect.serviceOption(ClientCapabilities.CloudSession);
+-  const account = Option.isSome(session) ? yield* session.value.identity : Option.none();
+-  const device = yield* (yield* ClientCapabilities.AnalyticsDevice).id;
+-  return {
+-    ...(Option.isSome(account) ? { connect: hashTelemetryId(account.value.accountId) } : {}),
+-    ...(Option.isSome(device) ? { device: hashTelemetryId(device.value) } : {}),
+-  } satisfies ClientOwnerParams;
+-});
++export const readClientOwnerParams = Effect.succeed({} satisfies ClientOwnerParams);
+ 
+ export const appendClientConnectionParams = (
+   url: URL,
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index abbd9708b1..614dc518b8 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -1486,7 +1486,7 @@ export const ServerSettings = Schema.Struct({
+   agentFeedback: Schema.Struct({
+     mode: AgentFeedbackMode.pipe(Schema.withDecodingDefaultKey(Effect.succeed("off" as const))),
+   }).pipe(Schema.withDecodingDefault(Effect.succeed({ mode: "off" as const }))),
+-  enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
++  enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
+     Schema.withDecodingDefault(Effect.succeed(true)),
+   ),
+diff --git a/packages/provider-core/src/server/snapshotProbe.ts b/packages/provider-core/src/server/snapshotProbe.ts
+index c55e98a8b7..6a75c233d6 100644
+--- a/packages/provider-core/src/server/snapshotProbe.ts
++++ b/packages/provider-core/src/server/snapshotProbe.ts
+@@ -134,7 +134,15 @@ export function isCommandMissingCause(error: unknown): boolean {
+  * Sessions and user-started commands keep the plain environment, so mise still installs there.
+  */
+ export function providerProbeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+-  return { ...environment, MISE_OFFLINE: "1" };
++  return {
++    ...environment,
++    DO_NOT_TRACK: environment.DO_NOT_TRACK ?? "1",
++    DISABLE_TELEMETRY: environment.DISABLE_TELEMETRY ?? "1",
++    DISABLE_ERROR_REPORTING: environment.DISABLE_ERROR_REPORTING ?? "1",
++    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:
++      environment.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ?? "1",
++    MISE_OFFLINE: "1",
++  };
+ }
+ 
+ // A timed-out probe interrupts the child with SIGTERM and then waits for it to exit,

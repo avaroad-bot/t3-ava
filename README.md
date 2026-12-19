@@ -2,6 +2,8 @@
 
 A privacy-hardened build of [T3 Code](https://github.com/pingdotgg/t3code) (MIT, based on `v0.1.13`) with T3 product telemetry disabled, a reorganized collapsible sidebar, live job progress bars, expandable context breakdowns, and bundled multi-model & workflow skills (`/debate`, `/roundtable`, `/xreview`, `/handoff`, `/save-chat`).
 
+> **Audit it and make it yours:** Treat this repo as a starting point, not a black box. Every change on top of upstream T3 Code is kept as a small, readable patch in [`patches/`](patches/). We strongly recommend pointing your own coding agents at this repo to independently audit the patches and scripts before installing or building — and to tailor the UI, defaults, and skills to fit your own workflow.
+
 ## Downloads
 
 Grab the latest release files from the **Releases** tab on GitHub (verify checksums against `SHA256SUMS.txt`):
@@ -217,6 +219,7 @@ progress clear my-job     # removes immediately
 - Collapsible named sections in the sidebar with drag-and-drop for both projects and chats (synced two-way across devices).
 - Compact single-line pill composer with solid high-contrast bottom status strip.
 - Assistant message footer with live relative timestamps, per-thread **Pin message** jump bar, quote-selection popover, and OS **Read aloud**.
+- One-click file downloads via a **Download file** button in the file preview bar and right-click **Download file** on chat file chips and the file explorer tree (works for both local and remote servers).
 
 ---
 
@@ -225,22 +228,26 @@ progress clear my-job     # removes immediately
 T3 Ava is built for privacy-conscious local and self-hosted use:
 
 - **Disabled in T3 Ava:**
-  - T3 product analytics (`ingest.t3.codes`), relay/Axiom tracing, and T3 agent feedback delivery are disabled.
-  - Built-in desktop auto-updating is disabled (no update feed configured).
+  - T3 product analytics (`ingest.t3.codes`), relay/Axiom tracing, T3 agent feedback delivery, the GitHub star prompt, and hashed Connect account/device owner IDs on environment connections are disabled.
+  - Agent CLI telemetry is opted out by default before spawning (`DO_NOT_TRACK`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` default to `1` unless explicitly overridden, and Codex app-server launches with `-c analytics.enabled=false`).
+  - Built-in desktop auto-updating and upstream server self-update (`t3 update`, pinned runtime downloads, and the UI server updater) are disabled so stock upstream builds never overwrite T3 Ava.
+  - Remote build task caching (`.task-cache.json`) is removed so source builds stay local.
+  - Provider version update checks default to off (the toggle remains available in Settings if you want them).
   - Automatic external favicon lookups (Google `s2/favicons` and automatic `/favicon.ico` fetches) are disabled.
   - Remote `http://` and `https://` images and videos inside chat markdown require an explicit click to load (preventing markdown image URL data leaks), while local attachments and workspace screenshots still load normally.
+  - Full side-by-side isolation from official T3 Code: dedicated `t3ava://` / `t3ava-dev://` protocol schemes, `t3ava` safe storage keychain entry, `~/.t3-ava` default home across desktop/server/CLI, and a dedicated CLI shim marker.
   - No T3 Connect relay keys or Clerk keys are compiled into these builds.
 - **Expected outbound connections that remain (upstream T3 Code):**
   - Direct requests to whichever AI providers, MCP servers, Git hosts, or integrations you explicitly sign into or configure (note: if you enable the Cursor provider, its SDK bundles Statsig).
   - Unauthenticated read-only GitHub fetches for the model catalog (at most hourly during provider health checks) and the LiteLLM pricing table when viewing Usage.
-  - Read-only provider version checks (npm / official provider release manifests) during provider health checks, and runtime downloads when you click Install/Update for a provider (such as Managed Codex or Antigravity).
+  - Read-only provider version checks (npm / official provider release manifests) only if you turn **Provider update checks** back on in Settings, plus runtime downloads when you explicitly click Install/Update for a provider (such as Managed Codex or Antigravity).
   - Optional user-configured features if you turn them on yourself (such as OpenTelemetry export, cloud speech transcription, or T3 Connect).
 
 ---
 
 ## 6. Build, Verify & Customize from Source
 
-All 34 changes on top of upstream `pingdotgg/t3code` (`v0.1.13`) are included as individual, readable patches in [`patches/`](patches/) so you can inspect every line changed, tweak the UI or behavior, or build for another platform yourself:
+All 39 changes on top of upstream `pingdotgg/t3code` (`v0.1.13`) are included as individual, readable patches in [`patches/`](patches/) so you can inspect every line changed, have your own agents audit or customize them, or build for another platform yourself:
 
 ```bash
 git clone --branch v0.1.13 --depth 1 https://github.com/pingdotgg/t3code.git src
